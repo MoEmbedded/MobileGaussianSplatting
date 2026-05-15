@@ -1,0 +1,343 @@
+#include "MobileGaussianSplattingGpuRenderer.h"
+
+#include "GlobalShader.h"
+#include "CommonRenderResources.h"
+#include "MobileGaussianSplattingRuntime.h"
+#include "PipelineStateCache.h"
+#include "RenderGraphBuilder.h"
+#include "RenderGraphUtils.h"
+#include "RenderResource.h"
+#include "RendererInterface.h"
+#include "RHIStaticStates.h"
+#include "SceneView.h"
+#include "ShaderParameterStruct.h"
+
+int32 MobileGS_GetGpuDebugMode();
+
+namespace
+{
+	FCriticalSection GMobileGSGpuProxyLock;
+	TArray<TSharedRef<FMobileGSGpuProxyData, ESPMode::ThreadSafe>> GMobileGSGpuProxies;
+	uint64 GNextMobileGSGpuProxyId = 1;
+
+	struct FMobileGSDrawViewInfo
+	{
+		const FSceneView* SceneView = nullptr;
+		FIntRect ViewRect;
+	};
+
+	class FMobileGSSplatVS final : public FGlobalShader
+	{
+		DECLARE_GLOBAL_SHADER(FMobileGSSplatVS);
+		SHADER_USE_PARAMETER_STRUCT(FMobileGSSplatVS, FGlobalShader);
+
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER_SRV(StructuredBuffer<uint>, PackedSplatWords)
+			SHADER_PARAMETER_SRV(StructuredBuffer<uint>, VisibleSplatIndices)
+			SHADER_PARAMETER_SRV(StructuredBuffer<uint>, SplatChunkIndices)
+			SHADER_PARAMETER_SRV(StructuredBuffer<FMobileGSChunkInfo>, ChunkData)
+			SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+			SHADER_PARAMETER(FMatrix44f, LocalToWorld)
+			SHADER_PARAMETER(FVector3f, AssetCenter)
+			SHADER_PARAMETER(float, PackedRadiusScale)
+			SHADER_PARAMETER(float, MaxProjectedRadius)
+			SHADER_PARAMETER(float, MinAlpha)
+			SHADER_PARAMETER(FVector2f, ViewportSize)
+			SHADER_PARAMETER(uint32, PackedSplatStrideWords)
+			SHADER_PARAMETER(uint32, SourceSplatCount)
+			SHADER_PARAMETER(uint32, VisibleSplatCount)
+			SHADER_PARAMETER(uint32, DebugMode)
+		END_SHADER_PARAMETER_STRUCT()
+
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+		{
+			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+		}
+	};
+
+	class FMobileGSSplatPS final : public FGlobalShader
+	{
+		DECLARE_GLOBAL_SHADER(FMobileGSSplatPS);
+		SHADER_USE_PARAMETER_STRUCT(FMobileGSSplatPS, FGlobalShader);
+
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER(float, MinAlpha)
+		END_SHADER_PARAMETER_STRUCT()
+
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+		{
+			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+		}
+	};
+
+	IMPLEMENT_GLOBAL_SHADER(FMobileGSSplatVS, "/Plugin/MobileGaussianSplatting/MobileGSSplatRender.usf", "MainVS", SF_Vertex);
+	IMPLEMENT_GLOBAL_SHADER(FMobileGSSplatPS, "/Plugin/MobileGaussianSplatting/MobileGSSplatRender.usf", "MainPS", SF_Pixel);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FMobileGSSplatPassParameters, )
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
+
+	template <typename ElementType>
+	void CreateStructuredBufferFromArray(
+		FRHICommandListBase& RHICmdList,
+		const TCHAR* DebugName,
+		const TArray<ElementType>& Source,
+		FBufferRHIRef& OutBuffer,
+		FShaderResourceViewRHIRef& OutSRV)
+	{
+		if (Source.Num() <= 0)
+		{
+			return;
+		}
+
+		const uint32 Stride = sizeof(ElementType);
+		const uint32 BufferBytes = Source.Num() * Stride;
+		FRHIBufferCreateDesc Desc = FRHIBufferCreateDesc::Create(
+			DebugName,
+			BufferBytes,
+			Stride,
+			BUF_Static | BUF_ShaderResource | BUF_StructuredBuffer)
+			.SetInitialState(ERHIAccess::SRVMask);
+		OutBuffer = RHICmdList.CreateBuffer(Desc);
+		void* Data = RHICmdList.LockBuffer(OutBuffer, 0, BufferBytes, RLM_WriteOnly);
+		FMemory::Memcpy(Data, Source.GetData(), BufferBytes);
+		RHICmdList.UnlockBuffer(OutBuffer);
+		OutSRV = RHICmdList.CreateShaderResourceView(
+			OutBuffer,
+			FRHIViewDesc::CreateBufferSRV()
+				.SetType(FRHIViewDesc::EBufferType::Structured)
+				.SetStride(Stride));
+	}
+
+	void DrawGpuProxy_RenderThread(
+		FRHICommandListImmediate& RHICmdList,
+		const FMobileGSDrawViewInfo& ViewInfo,
+		const FMobileGSGpuProxyData& ProxyData)
+	{
+		if (!ProxyData.HasValidCpuData())
+		{
+			return;
+		}
+
+		ProxyData.InitRHI(RHICmdList);
+		if (!ProxyData.IsRHIReady())
+		{
+			return;
+		}
+
+		TShaderMapRef<FMobileGSSplatVS> VertexShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		TShaderMapRef<FMobileGSSplatPS> PixelShader(GetGlobalShaderMap(GMaxRHIFeatureLevel));
+		if (!VertexShader.IsValid() || !PixelShader.IsValid())
+		{
+			return;
+		}
+
+		FGraphicsPipelineStateInitializer GraphicsPSOInit;
+		RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
+		GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+		GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+		GraphicsPSOInit.BlendState = TStaticBlendState<
+			CW_RGBA, BO_Add, BF_One, BF_InverseSourceAlpha, BO_Add, BF_One, BF_InverseSourceAlpha
+		>::GetRHI();
+		GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+		GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+		GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+		GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+		SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
+
+		const FIntRect ViewRect = ViewInfo.ViewRect;
+		RHICmdList.SetViewport(ViewRect.Min.X, ViewRect.Min.Y, 0.0f, ViewRect.Max.X, ViewRect.Max.Y, 1.0f);
+
+		const FSceneView* SceneView = ViewInfo.SceneView;
+		if (SceneView == nullptr || !SceneView->ViewUniformBuffer.IsValid())
+		{
+			return;
+		}
+
+		FMobileGSSplatVS::FParameters VSParameters;
+		const FMatrix LocalToClip = FMatrix(ProxyData.LocalToWorld) * SceneView->ViewMatrices.GetViewProjectionMatrix();
+		VSParameters.PackedSplatWords = ProxyData.PackedSplatBufferSRV;
+		VSParameters.VisibleSplatIndices = ProxyData.VisibleIndexBufferSRV;
+		VSParameters.SplatChunkIndices = ProxyData.SplatChunkIndexBufferSRV;
+		VSParameters.ChunkData = ProxyData.ChunkBufferSRV;
+		VSParameters.View = SceneView->ViewUniformBuffer;
+		VSParameters.LocalToWorld = FMatrix44f(LocalToClip);
+		VSParameters.AssetCenter = ProxyData.bCenterAsset ? ProxyData.AssetCenter : FVector3f::ZeroVector;
+		VSParameters.PackedRadiusScale = FMath::Max(0.001f, ProxyData.PackedRadiusScale);
+		VSParameters.MaxProjectedRadius = FMath::Max(1.0f, ProxyData.MaxProjectedRadius);
+		VSParameters.MinAlpha = FMath::Clamp(ProxyData.MinAlpha, 0.0f, 1.0f);
+		VSParameters.ViewportSize = FVector2f(
+			FMath::Max(1, ViewRect.Width()),
+			FMath::Max(1, ViewRect.Height()));
+		VSParameters.PackedSplatStrideWords = FMath::Max(1, ProxyData.PackedSplatStrideWords);
+		VSParameters.SourceSplatCount = FMath::Max(0, ProxyData.SourceSplatCount);
+		VSParameters.VisibleSplatCount = FMath::Max(0, ProxyData.VisibleSplatCount);
+		VSParameters.DebugMode = FMath::Max(0, MobileGS_GetGpuDebugMode());
+		SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), VSParameters);
+
+		FMobileGSSplatPS::FParameters PSParameters;
+		PSParameters.MinAlpha = FMath::Clamp(ProxyData.MinAlpha, 0.0f, 1.0f);
+		SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), PSParameters);
+
+		RHICmdList.SetStreamSource(0, nullptr, 0);
+		RHICmdList.DrawIndexedPrimitive(
+			ProxyData.IndexBuffer,
+			0,
+			0,
+			4,
+			0,
+			2,
+			ProxyData.VisibleSplatCount);
+	}
+}
+
+bool FMobileGSGpuProxyData::HasValidCpuData() const
+{
+	return PackedSplatWords.Num() > 0
+		&& VisibleSplatIndices.Num() > 0
+		&& SplatChunkIndices.Num() > 0
+		&& Chunks.Num() > 0
+		&& VisibleSplatCount > 0
+		&& SourceSplatCount > 0;
+}
+
+bool FMobileGSGpuProxyData::IsRHIReady() const
+{
+	return PackedSplatBufferSRV.IsValid()
+		&& VisibleIndexBufferSRV.IsValid()
+		&& SplatChunkIndexBufferSRV.IsValid()
+		&& ChunkBufferSRV.IsValid()
+		&& IndexBuffer.IsValid();
+}
+
+void FMobileGSGpuProxyData::InitRHI(FRHICommandListBase& RHICmdList) const
+{
+	if (IsRHIReady() || !HasValidCpuData())
+	{
+		return;
+	}
+
+	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.PackedSplatWords"), PackedSplatWords, PackedSplatBuffer, PackedSplatBufferSRV);
+	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.VisibleSplatIndices"), VisibleSplatIndices, VisibleIndexBuffer, VisibleIndexBufferSRV);
+	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.SplatChunkIndices"), SplatChunkIndices, SplatChunkIndexBuffer, SplatChunkIndexBufferSRV);
+	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.ChunkData"), Chunks, ChunkBuffer, ChunkBufferSRV);
+
+	const uint16 Indices[6] = { 0, 1, 2, 1, 3, 2 };
+	FRHIBufferCreateDesc IndexDesc = FRHIBufferCreateDesc::Create(
+		TEXT("MobileGS.QuadIndexBuffer"),
+		sizeof(Indices),
+		sizeof(uint16),
+		BUF_Static | BUF_IndexBuffer)
+		.SetInitialState(ERHIAccess::VertexOrIndexBuffer);
+	IndexBuffer = RHICmdList.CreateBuffer(IndexDesc);
+	void* IndexData = RHICmdList.LockBuffer(IndexBuffer, 0, sizeof(Indices), RLM_WriteOnly);
+	FMemory::Memcpy(IndexData, Indices, sizeof(Indices));
+	RHICmdList.UnlockBuffer(IndexBuffer);
+}
+
+void FMobileGSGpuProxyData::ReleaseRHI()
+{
+	PackedSplatBuffer.SafeRelease();
+	PackedSplatBufferSRV.SafeRelease();
+	VisibleIndexBuffer.SafeRelease();
+	VisibleIndexBufferSRV.SafeRelease();
+	SplatChunkIndexBuffer.SafeRelease();
+	SplatChunkIndexBufferSRV.SafeRelease();
+	ChunkBuffer.SafeRelease();
+	ChunkBufferSRV.SafeRelease();
+	IndexBuffer.SafeRelease();
+}
+
+int64 FMobileGSGpuProxyData::GetGpuUploadBytes() const
+{
+	return static_cast<int64>(PackedSplatWords.Num()) * sizeof(uint32)
+		+ static_cast<int64>(VisibleSplatIndices.Num()) * sizeof(uint32)
+		+ static_cast<int64>(SplatChunkIndices.Num()) * sizeof(uint32)
+		+ static_cast<int64>(Chunks.Num()) * sizeof(FMobileGSGpuChunkInfo)
+		+ 6 * static_cast<int64>(sizeof(uint16));
+}
+
+uint64 MobileGS_AllocateGpuProxyId()
+{
+	FScopeLock Lock(&GMobileGSGpuProxyLock);
+	return GNextMobileGSGpuProxyId++;
+}
+
+void MobileGS_RegisterGpuProxy(const TSharedRef<FMobileGSGpuProxyData, ESPMode::ThreadSafe>& ProxyData)
+{
+	FScopeLock Lock(&GMobileGSGpuProxyLock);
+	GMobileGSGpuProxies.AddUnique(ProxyData);
+}
+
+void MobileGS_UnregisterGpuProxy(uint64 ProxyId)
+{
+	TSharedPtr<FMobileGSGpuProxyData, ESPMode::ThreadSafe> RemovedProxy;
+	{
+		FScopeLock Lock(&GMobileGSGpuProxyLock);
+		for (int32 Index = GMobileGSGpuProxies.Num() - 1; Index >= 0; --Index)
+		{
+			if (GMobileGSGpuProxies[Index]->ProxyId == ProxyId)
+			{
+				RemovedProxy = GMobileGSGpuProxies[Index];
+				GMobileGSGpuProxies.RemoveAtSwap(Index, 1, EAllowShrinking::No);
+				break;
+			}
+		}
+	}
+
+	if (RemovedProxy.IsValid())
+	{
+		ENQUEUE_RENDER_COMMAND(FMobileGSGpuProxyRelease)(
+			[RemovedProxy](FRHICommandListImmediate& RHICmdList)
+			{
+				RemovedProxy->ReleaseRHI();
+			});
+	}
+}
+
+void MobileGS_OnPostOpaqueRender_RenderThread(FPostOpaqueRenderParameters& Parameters)
+{
+	if (Parameters.GraphBuilder == nullptr || Parameters.ColorTexture == nullptr)
+	{
+		return;
+	}
+
+	TArray<TSharedRef<FMobileGSGpuProxyData, ESPMode::ThreadSafe>> Proxies;
+	{
+		FScopeLock Lock(&GMobileGSGpuProxyLock);
+		Proxies = GMobileGSGpuProxies;
+	}
+
+	if (Proxies.Num() == 0)
+	{
+		return;
+	}
+
+	FRDGBuilder& GraphBuilder = *Parameters.GraphBuilder;
+	const FMobileGSDrawViewInfo ViewInfo{
+		reinterpret_cast<const FSceneView*>(Parameters.View),
+		Parameters.ViewportRect
+	};
+	FMobileGSSplatPassParameters* PassParameters = GraphBuilder.AllocParameters<FMobileGSSplatPassParameters>();
+	PassParameters->RenderTargets[0] = FRenderTargetBinding(Parameters.ColorTexture, ERenderTargetLoadAction::ELoad);
+	if (Parameters.DepthTexture != nullptr)
+	{
+		PassParameters->RenderTargets.DepthStencil = FDepthStencilBinding(
+			Parameters.DepthTexture,
+			ERenderTargetLoadAction::ELoad,
+			ERenderTargetLoadAction::ELoad,
+			FExclusiveDepthStencil::DepthRead_StencilNop);
+	}
+
+	GraphBuilder.AddPass(
+		RDG_EVENT_NAME("MobileGS_GPUCompactExpansion"),
+		PassParameters,
+		ERDGPassFlags::Raster,
+		[Proxies, ViewInfo](FRHICommandListImmediate& RHICmdList)
+		{
+			for (const TSharedRef<FMobileGSGpuProxyData, ESPMode::ThreadSafe>& Proxy : Proxies)
+			{
+				DrawGpuProxy_RenderThread(RHICmdList, ViewInfo, Proxy.Get());
+			}
+		});
+}

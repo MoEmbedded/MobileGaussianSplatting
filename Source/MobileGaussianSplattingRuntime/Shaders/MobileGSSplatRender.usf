@@ -1,0 +1,229 @@
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Public/Platform.ush"
+
+struct FMobileGSChunkInfo
+{
+	float4 OriginRadius;
+	float4 ExtentPage;
+};
+
+StructuredBuffer<uint> PackedSplatWords;
+StructuredBuffer<uint> VisibleSplatIndices;
+StructuredBuffer<uint> SplatChunkIndices;
+StructuredBuffer<FMobileGSChunkInfo> ChunkData;
+
+float4x4 LocalToWorld;
+float3 AssetCenter;
+float PackedRadiusScale;
+float MaxProjectedRadius;
+float MinAlpha;
+float2 ViewportSize;
+uint PackedSplatStrideWords;
+uint SourceSplatCount;
+uint VisibleSplatCount;
+uint DebugMode;
+
+struct FMobileGSVSOutput
+{
+	float4 Position : SV_Position;
+	float2 GaussianUV : TEXCOORD0;
+	nointerpolation float4 Color : COLOR0;
+};
+
+uint ReadUInt16(uint Word, uint Shift)
+{
+	return (Word >> Shift) & 0xffffu;
+}
+
+float DecodeUNorm16(uint Value)
+{
+	return float(Value) * (1.0 / 65535.0);
+}
+
+float DecodeSNorm8(uint Value)
+{
+	return (float(Value & 0xffu) * (2.0 / 255.0)) - 1.0;
+}
+
+float4 DecodeQuat(uint Word)
+{
+	float4 Q;
+	Q.x = DecodeSNorm8(Word);
+	Q.y = DecodeSNorm8(Word >> 8);
+	Q.z = DecodeSNorm8(Word >> 16);
+	Q.w = DecodeSNorm8(Word >> 24);
+	return normalize(Q);
+}
+
+float3 RotateByQuat(float4 Q, float3 V)
+{
+	return V + 2.0 * cross(Q.xyz, cross(Q.xyz, V) + Q.w * V);
+}
+
+float4 ClipFromLocal(float3 LocalPosition)
+{
+	return mul(float4(LocalPosition, 1.0), LocalToWorld);
+}
+
+float2 ProjectAxisPixels(float4 CenterClip, float3 CenterLocal, float3 AxisLocal)
+{
+	float4 AxisClip = ClipFromLocal(CenterLocal + AxisLocal);
+	float CenterW = max(abs(CenterClip.w), 1.0e-5);
+	float AxisW = max(abs(AxisClip.w), 1.0e-5);
+	float2 CenterNdc = CenterClip.xy / CenterW;
+	float2 AxisNdc = AxisClip.xy / AxisW;
+	return (AxisNdc - CenterNdc) * ViewportSize * float2(0.5, -0.5);
+}
+
+void BuildEllipseAxes(float2 VX, float2 VY, float2 VZ, out float2 Axis0, out float2 Axis1)
+{
+	float A = VX.x * VX.x + VY.x * VY.x + VZ.x * VZ.x;
+	float B = VX.x * VX.y + VY.x * VY.y + VZ.x * VZ.y;
+	float C = VX.y * VX.y + VY.y * VY.y + VZ.y * VZ.y;
+	float TraceHalf = 0.5 * (A + C);
+	float Delta = sqrt(max(0.0, (0.5 * (A - C)) * (0.5 * (A - C)) + B * B));
+	float Lambda0 = max(0.25, TraceHalf + Delta);
+	float Lambda1 = max(0.25, TraceHalf - Delta);
+
+	float2 Dir0 = abs(B) > 1.0e-4 ? normalize(float2(B, Lambda0 - A)) : (A >= C ? float2(1.0, 0.0) : float2(0.0, 1.0));
+	float2 Dir1 = float2(-Dir0.y, Dir0.x);
+	Axis0 = Dir0 * min(sqrt(Lambda0) * 2.5, MaxProjectedRadius);
+	Axis1 = Dir1 * min(sqrt(Lambda1) * 2.5, MaxProjectedRadius);
+}
+
+FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_InstanceID)
+{
+	FMobileGSVSOutput Output;
+	Output.Position = float4(0.0, 0.0, 0.0, 0.0);
+	Output.GaussianUV = float2(0.0, 0.0);
+	Output.Color = float4(0.0, 0.0, 0.0, 0.0);
+
+	if (InstanceId >= VisibleSplatCount)
+	{
+		return Output;
+	}
+
+	uint SplatIndex = VisibleSplatIndices[InstanceId];
+	if (SplatIndex >= SourceSplatCount)
+	{
+		return Output;
+	}
+
+	uint WordBase = SplatIndex * PackedSplatStrideWords;
+	uint W0 = PackedSplatWords[WordBase + 0];
+	uint W1 = PackedSplatWords[WordBase + 1];
+	uint W2 = PackedSplatWords[WordBase + 2];
+	uint W3 = PackedSplatWords[WordBase + 3];
+	uint W4 = PackedSplatWords[WordBase + 4];
+
+	float Opacity = float((W3 >> 24) & 0xffu) * (1.0 / 255.0);
+	if (Opacity < MinAlpha)
+	{
+		return Output;
+	}
+
+	float4 DecodedColor = float4(
+		float(W3 & 0xffu) * (1.0 / 255.0),
+		float((W3 >> 8) & 0xffu) * (1.0 / 255.0),
+		float((W3 >> 16) & 0xffu) * (1.0 / 255.0),
+		Opacity);
+
+	if (DebugMode == 1u)
+	{
+		uint GridColumns = 160u;
+		uint DebugInstance = InstanceId % (GridColumns * 90u);
+		float2 Grid = float2(DebugInstance % GridColumns, DebugInstance / GridColumns);
+		float2 Corners[4] =
+		{
+			float2(-1.0, -1.0),
+			float2( 1.0, -1.0),
+			float2(-1.0,  1.0),
+			float2( 1.0,  1.0)
+		};
+		float2 Corner = Corners[VertexId & 3u];
+		float2 CenterNdc = float2(-0.95, 0.90) + (Grid / float2(159.0, 89.0)) * float2(1.90, -1.75);
+		Output.Position = float4(CenterNdc + Corner * 0.0045, 0.5, 1.0);
+		Output.GaussianUV = Corner * 1.5;
+		Output.Color = float4(DecodedColor.rgb, 0.85);
+		return Output;
+	}
+
+	uint ChunkIndex = SplatChunkIndices[SplatIndex];
+	FMobileGSChunkInfo Chunk = ChunkData[ChunkIndex];
+	float3 NormalizedPosition = float3(
+		DecodeUNorm16(ReadUInt16(W0, 0)),
+		DecodeUNorm16(ReadUInt16(W0, 16)),
+		DecodeUNorm16(ReadUInt16(W1, 0)));
+	float3 Radii = float3(
+		DecodeUNorm16(ReadUInt16(W1, 16)),
+		DecodeUNorm16(ReadUInt16(W2, 0)),
+		DecodeUNorm16(ReadUInt16(W2, 16))) * PackedRadiusScale;
+
+	float3 CenterLocal = Chunk.OriginRadius.xyz + ((NormalizedPosition * 2.0) - 1.0) * max(Chunk.ExtentPage.xyz, float3(0.001, 0.001, 0.001)) - AssetCenter;
+	float4 CenterClip = ClipFromLocal(CenterLocal);
+
+	if (DebugMode == 2u)
+	{
+		float2 Corners[4] =
+		{
+			float2(-1.0, -1.0),
+			float2( 1.0, -1.0),
+			float2(-1.0,  1.0),
+			float2( 1.0,  1.0)
+		};
+		float2 Corner = Corners[VertexId & 3u];
+		float SafeW = max(abs(CenterClip.w), 1.0e-4);
+		float2 CenterNdc = CenterClip.xy / SafeW;
+		float2 PixelOffset = Corner * 8.0;
+		float2 NdcOffset = PixelOffset / max(ViewportSize, float2(1.0, 1.0)) * float2(2.0, -2.0);
+		Output.Position = float4(CenterNdc + NdcOffset, 0.35, 1.0);
+		Output.GaussianUV = Corner * 1.5;
+		Output.Color = CenterClip.w >= 0.0
+			? float4(float3(1.0, 0.0, 1.0), 0.95)
+			: float4(float3(0.0, 1.0, 1.0), 0.95);
+		return Output;
+	}
+
+	if (CenterClip.w <= 1.0e-4)
+	{
+		return Output;
+	}
+
+	float4 Q = DecodeQuat(W4);
+	float3 AxisLocalX = RotateByQuat(Q, float3(1.0, 0.0, 0.0)) * Radii.x;
+	float3 AxisLocalY = RotateByQuat(Q, float3(0.0, 1.0, 0.0)) * Radii.y;
+	float3 AxisLocalZ = RotateByQuat(Q, float3(0.0, 0.0, 1.0)) * Radii.z;
+
+	float2 Axis0;
+	float2 Axis1;
+	BuildEllipseAxes(
+		ProjectAxisPixels(CenterClip, CenterLocal, AxisLocalX),
+		ProjectAxisPixels(CenterClip, CenterLocal, AxisLocalY),
+		ProjectAxisPixels(CenterClip, CenterLocal, AxisLocalZ),
+		Axis0,
+		Axis1);
+
+	float2 Corners[4] =
+	{
+		float2(-1.0, -1.0),
+		float2( 1.0, -1.0),
+		float2(-1.0,  1.0),
+		float2( 1.0,  1.0)
+	};
+
+	float2 Corner = Corners[VertexId & 3u];
+	float2 PixelOffset = Axis0 * Corner.x + Axis1 * Corner.y;
+	float2 NdcOffset = PixelOffset / max(ViewportSize, float2(1.0, 1.0)) * float2(2.0, -2.0);
+	Output.Position = float4(CenterClip.xy + NdcOffset * CenterClip.w, CenterClip.z, CenterClip.w);
+	Output.GaussianUV = Corner * 2.5;
+	Output.Color = DecodedColor;
+	return Output;
+}
+
+float4 MainPS(FMobileGSVSOutput Input) : SV_Target0
+{
+	float Radius2 = dot(Input.GaussianUV, Input.GaussianUV);
+	float Alpha = Input.Color.a * exp(-Radius2);
+	clip(Alpha - MinAlpha);
+	return float4(Input.Color.rgb * Alpha, Alpha);
+}

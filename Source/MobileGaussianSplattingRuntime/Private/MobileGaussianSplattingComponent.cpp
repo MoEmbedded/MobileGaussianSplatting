@@ -1,6 +1,7 @@
 #include "MobileGaussianSplattingComponent.h"
 
 #include "GaussianSplatMobileAsset.h"
+#include "MobileGaussianSplattingGpuRenderer.h"
 #include "MobileGaussianSplattingRuntime.h"
 #include "DynamicMeshBuilder.h"
 #include "Engine/Engine.h"
@@ -45,22 +46,31 @@ namespace
 			float Radius = 8.0f;
 		};
 
-		FMobileGaussianSplattingSceneProxy(const UMobileGaussianSplattingComponent* Component, TArray<FPreviewSplat>&& InPreviewSplats)
+		FMobileGaussianSplattingSceneProxy(
+			const UMobileGaussianSplattingComponent* Component,
+			TArray<FPreviewSplat>&& InPreviewSplats,
+			TSharedPtr<FMobileGSGpuProxyData, ESPMode::ThreadSafe> InGpuProxyData)
 			: FPrimitiveSceneProxy(Component)
 			, PreviewSplats(MoveTemp(InPreviewSplats))
+			, GpuProxyData(MoveTemp(InGpuProxyData))
 			, MaterialRenderProxy(Component->SplatMaterial != nullptr ? Component->SplatMaterial->GetRenderProxy() : nullptr)
 			, MaterialInterface(Component->SplatMaterial)
 			, MaterialRelevance(Component->SplatMaterial != nullptr ? Component->SplatMaterial->GetRelevance_Concurrent(GetScene().GetShaderPlatform()) : FMaterialRelevance())
 			, VertexFactory(GetScene().GetFeatureLevel(), "FMobileGaussianSplattingSceneProxy")
 			, bHasAssignedMaterial(Component->SplatMaterial != nullptr)
-			, bUsePersistentBuffers(MobileGS_GetRenderBackend() >= 0)
+			, bUseGpuExpansion(MobileGS_GetRenderBackend() == 1 && GpuProxyData.IsValid())
+			, bUsePersistentBuffers(MobileGS_GetRenderBackend() == 0)
 			, DebugColor(Component->DebugSplatColor)
 			, DebugPointSize(Component->DebugSplatPointSize)
 			, LocalRadius(FMath::Max(1.0f, Component->DebugCloudRadius))
 		{
 			bWillEverBeLit = false;
 			bSinglePassGDME = true;
-			if (bUsePersistentBuffers)
+			if (bUseGpuExpansion)
+			{
+				MobileGS_RegisterGpuProxy(GpuProxyData.ToSharedRef());
+			}
+			else if (bUsePersistentBuffers)
 			{
 				BuildPersistentBuffers_GameThread();
 			}
@@ -68,6 +78,10 @@ namespace
 
 		virtual ~FMobileGaussianSplattingSceneProxy()
 		{
+			if (bUseGpuExpansion && GpuProxyData.IsValid())
+			{
+				MobileGS_UnregisterGpuProxy(GpuProxyData->ProxyId);
+			}
 			if (bUsePersistentBuffers)
 			{
 				VertexFactory.ReleaseResource();
@@ -111,6 +125,11 @@ namespace
 					}
 				}
 				if (SplatMaterialProxy == nullptr)
+				{
+					continue;
+				}
+
+				if (bUseGpuExpansion)
 				{
 					continue;
 				}
@@ -300,12 +319,14 @@ namespace
 		}
 
 		TArray<FPreviewSplat> PreviewSplats;
+		TSharedPtr<FMobileGSGpuProxyData, ESPMode::ThreadSafe> GpuProxyData;
 		const FMaterialRenderProxy* MaterialRenderProxy = nullptr;
 		UMaterialInterface* MaterialInterface = nullptr;
 		FMaterialRelevance MaterialRelevance;
 		mutable FLocalVertexFactory VertexFactory;
 		mutable FStaticMeshVertexBuffers StaticMeshVertexBuffers;
 		bool bHasAssignedMaterial = false;
+		bool bUseGpuExpansion = false;
 		bool bUsePersistentBuffers = true;
 		FLinearColor DebugColor;
 		float DebugPointSize = 8.0f;
@@ -392,7 +413,10 @@ namespace
 	static int32 GetEffectivePreviewSplatDrawLimit(int32 ComponentLimit)
 	{
 		const int32 Phase7DefaultBudget = 32768;
-		const int32 RequestedLimit = ComponentLimit <= 4096 ? Phase7DefaultBudget : ComponentLimit;
+		const int32 GpuExpansionDefaultBudget = 1000000;
+		const int32 RequestedLimit = MobileGS_GetRenderBackend() == 1
+			? (ComponentLimit <= 150000 ? GpuExpansionDefaultBudget : ComponentLimit)
+			: (ComponentLimit <= 4096 ? Phase7DefaultBudget : ComponentLimit);
 		return FMath::Clamp(RequestedLimit, 1, MobileGS_GetMaxVisibleSplats());
 	}
 
@@ -776,6 +800,67 @@ namespace
 		return Result;
 	}
 
+	static TSharedPtr<FMobileGSGpuProxyData, ESPMode::ThreadSafe> BuildGpuProxyDataFromSelection(
+		const UGaussianSplatMobileAsset& Asset,
+		const FSelectionResult& Selection,
+		const FMatrix& LocalToWorld,
+		bool bCenterAssetAtComponentOrigin)
+	{
+		if (!Asset.HasCompactPayload() || Selection.VisibleSplatIndices.Num() <= 0)
+		{
+			return nullptr;
+		}
+
+		TSharedRef<FMobileGSGpuProxyData, ESPMode::ThreadSafe> Data = MakeShared<FMobileGSGpuProxyData, ESPMode::ThreadSafe>();
+		Data->ProxyId = MobileGS_AllocateGpuProxyId();
+		Data->LocalToWorld = FMatrix44f(LocalToWorld);
+		Data->AssetCenter = FVector3f(Asset.AssetBounds.Origin);
+		Data->PackedRadiusScale = FMath::Max(0.001f, Asset.PackedRadiusScale);
+		Data->MaxProjectedRadius = MobileGS_GetMaxProjectedRadius();
+		Data->MinAlpha = MobileGS_GetMinAlpha();
+		Data->PackedSplatStrideWords = FMath::Max(1, Asset.PackedSplatStrideBytes / static_cast<int32>(sizeof(uint32)));
+		Data->SourceSplatCount = static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32));
+		Data->VisibleSplatCount = Selection.VisibleSplatIndices.Num();
+		Data->bCenterAsset = bCenterAssetAtComponentOrigin;
+
+		const int32 WordCount = Asset.PackedSplatData.Num() / static_cast<int32>(sizeof(uint32));
+		Data->PackedSplatWords.SetNumUninitialized(WordCount);
+		FMemory::Memcpy(Data->PackedSplatWords.GetData(), Asset.PackedSplatData.GetData(), WordCount * sizeof(uint32));
+
+		Data->VisibleSplatIndices.Reserve(Selection.VisibleSplatIndices.Num());
+		for (const int32 SplatIndex : Selection.VisibleSplatIndices)
+		{
+			Data->VisibleSplatIndices.Add(static_cast<uint32>(FMath::Max(0, SplatIndex)));
+		}
+
+		Data->Chunks.Reserve(Asset.Chunks.Num());
+		Data->SplatChunkIndices.SetNumZeroed(Data->SourceSplatCount);
+		for (int32 ChunkIndex = 0; ChunkIndex < Asset.Chunks.Num(); ++ChunkIndex)
+		{
+			const FGaussianSplatMobileChunk& SourceChunk = Asset.Chunks[ChunkIndex];
+			FMobileGSGpuChunkInfo& ChunkInfo = Data->Chunks.AddDefaulted_GetRef();
+			ChunkInfo.OriginRadius = FVector4f(
+				static_cast<float>(SourceChunk.Bounds.Origin.X),
+				static_cast<float>(SourceChunk.Bounds.Origin.Y),
+				static_cast<float>(SourceChunk.Bounds.Origin.Z),
+				static_cast<float>(SourceChunk.Bounds.SphereRadius));
+			ChunkInfo.ExtentPage = FVector4f(
+				static_cast<float>(SourceChunk.Bounds.BoxExtent.X),
+				static_cast<float>(SourceChunk.Bounds.BoxExtent.Y),
+				static_cast<float>(SourceChunk.Bounds.BoxExtent.Z),
+				static_cast<float>(SourceChunk.PageIndex));
+
+			const int32 FirstSplat = GetChunkGlobalFirstSplat(Asset, SourceChunk);
+			const int32 EndSplat = FMath::Min(FirstSplat + SourceChunk.SplatCount, Data->SplatChunkIndices.Num());
+			for (int32 SplatIndex = FMath::Max(0, FirstSplat); SplatIndex < EndSplat; ++SplatIndex)
+			{
+				Data->SplatChunkIndices[SplatIndex] = static_cast<uint32>(ChunkIndex);
+			}
+		}
+
+		return Data;
+	}
+
 	static FString BuildSummaryText(const UGaussianSplatMobileAsset& Asset, const FSelectionResult& Selection, int32 DrawSplats)
 	{
 		return FString::Printf(
@@ -1006,12 +1091,25 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 	}
 
 	TArray<FMobileGaussianSplattingSceneProxy::FPreviewSplat> PreviewSplats;
+	TSharedPtr<FMobileGSGpuProxyData, ESPMode::ThreadSafe> GpuProxyData;
 	FSelectionResult Selection;
 	if (HasValidMobileSplatAsset())
 	{
 		Selection = SelectVisibleSplats(*MobileSplatAsset, GetEffectivePreviewSplatDrawLimit(PreviewSplatDrawLimit));
-		PreviewSplats = BuildAssetPreviewSplatsFromSelection(*MobileSplatAsset, Selection, bCenterAssetAtComponentOrigin);
-		if (MobileGS_GetRenderBackend() >= 0)
+		if (MobileGS_GetRenderBackend() == 1)
+		{
+			const double GpuStartSeconds = FPlatformTime::Seconds();
+			GpuProxyData = BuildGpuProxyDataFromSelection(*MobileSplatAsset, Selection, GetComponentToWorld().ToMatrixWithScale(), bCenterAssetAtComponentOrigin);
+			Selection.TransformMs = (FPlatformTime::Seconds() - GpuStartSeconds) * 1000.0;
+			Selection.TransientBytes = 0;
+			Selection.PersistentVertexBytes = 0;
+			Selection.UploadBytes = GpuProxyData.IsValid() ? GpuProxyData->GetGpuUploadBytes() : 0;
+		}
+		else
+		{
+			PreviewSplats = BuildAssetPreviewSplatsFromSelection(*MobileSplatAsset, Selection, bCenterAssetAtComponentOrigin);
+		}
+		if (MobileGS_GetRenderBackend() == 0)
 		{
 			constexpr int32 EstimatedPersistentVertexStride = 32;
 			Selection.PersistentVertexBytes = static_cast<int64>(PreviewSplats.Num()) * 6 * EstimatedPersistentVertexStride;
@@ -1064,24 +1162,39 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				Selection.OverdrawProxy,
 				MobileGS_GetTransformPath(),
 				Selection.TransformMs));
-			Module->RecordRunSummary(BuildSummaryText(*MobileSplatAsset, Selection, PreviewSplats.Num()));
+			Module->RecordRunSummary(BuildSummaryText(*MobileSplatAsset, Selection, MobileGS_GetRenderBackend() == 1 ? Selection.VisibleSplatIndices.Num() : PreviewSplats.Num()));
 		}
 
+		const int32 DrawSplatCount = MobileGS_GetRenderBackend() == 1 ? Selection.VisibleSplatIndices.Num() : PreviewSplats.Num();
 		Module->RecordEvent(TEXT("MGS-RND-100"), TEXT("Render"), FString::Printf(TEXT("Render proxy created HasAsset=%d RuntimeSplats=%d DrawSplats=%d"),
 			HasValidMobileSplatAsset() ? 1 : 0,
 			RuntimeSplats,
-			PreviewSplats.Num()));
+			DrawSplatCount));
 		Module->RecordEvent(TEXT("MGS-RND-300"), TEXT("Render"), FString::Printf(TEXT("First splat draw submitted Mode=%s Splats=%d"),
-			HasValidMobileSplatAsset() ? (MobileGS_GetRenderBackend() >= 0 ? TEXT("AssetPersistentBufferBillboard") : TEXT("AssetSixVertexBillboard")) : TEXT("DebugSixVertexBillboard"),
-			PreviewSplats.Num()));
+			HasValidMobileSplatAsset() ? (MobileGS_GetRenderBackend() == 1 ? TEXT("AssetGpuCompactExpansion") : (MobileGS_GetRenderBackend() == 0 ? TEXT("AssetPersistentBufferBillboard") : TEXT("AssetSixVertexBillboard"))) : TEXT("DebugSixVertexBillboard"),
+			DrawSplatCount));
 		Module->RecordEvent(TEXT("MGS-RND-310"), TEXT("Render"), FString::Printf(TEXT("GeometryBackend=%s Vertices=%d Triangles=%d Material=%s RenderBackend=%d PersistentVertexBytes=%lld"),
-			MobileGS_GetRenderBackend() >= 0 ? TEXT("PersistentLocalVertexBuffer") : TEXT("DynamicMeshBillboard"),
-			PreviewSplats.Num() * 6,
-			PreviewSplats.Num() * 2,
+			MobileGS_GetRenderBackend() == 1 ? TEXT("GpuCompactProceduralExpansion") : (MobileGS_GetRenderBackend() == 0 ? TEXT("PersistentLocalVertexBuffer") : TEXT("DynamicMeshBillboard")),
+			MobileGS_GetRenderBackend() == 1 ? DrawSplatCount * 4 : DrawSplatCount * 6,
+			DrawSplatCount * 2,
 			SplatMaterial != nullptr ? *SplatMaterial->GetName() : TEXT("None"),
 			MobileGS_GetRenderBackend(),
 			Selection.PersistentVertexBytes));
-		if (MobileGS_GetRenderBackend() >= 0)
+		if (MobileGS_GetRenderBackend() == 1 && GpuProxyData.IsValid())
+		{
+			Module->RecordEvent(TEXT("MGS-GPU-100"), TEXT("Render"), FString::Printf(TEXT("Compact GPU buffers staged DrawSplats=%d CompactBytes=%lld VisibleIndexBytes=%lld SplatChunkIndexBytes=%lld ChunkBytes=%lld UploadBytes=%lld"),
+				GpuProxyData->VisibleSplatCount,
+				static_cast<int64>(GpuProxyData->PackedSplatWords.Num()) * sizeof(uint32),
+				static_cast<int64>(GpuProxyData->VisibleSplatIndices.Num()) * sizeof(uint32),
+				static_cast<int64>(GpuProxyData->SplatChunkIndices.Num()) * sizeof(uint32),
+				static_cast<int64>(GpuProxyData->Chunks.Num()) * sizeof(FMobileGSGpuChunkInfo),
+				GpuProxyData->GetGpuUploadBytes()));
+			Module->RecordEvent(TEXT("MGS-GPU-200"), TEXT("Render"), FString::Printf(TEXT("DirectExpansionDraw VisibleSplats=%d Instances=%d QuadVertices=4 PackedStrideWords=%d"),
+				GpuProxyData->VisibleSplatCount,
+				GpuProxyData->VisibleSplatCount,
+				GpuProxyData->PackedSplatStrideWords));
+		}
+		else if (MobileGS_GetRenderBackend() == 0)
 		{
 			Module->RecordEvent(TEXT("MGS-RHI-100"), TEXT("Render"), FString::Printf(TEXT("Persistent buffers staged DrawSplats=%d VertexBytes=%lld PackedBytes=%lld CompactSource=1"),
 				PreviewSplats.Num(),
@@ -1094,11 +1207,11 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				*MobileSplatAsset->AssetBounds.Origin.ToString(),
 				MobileSplatAsset->AssetBounds.SphereRadius,
 				bCenterAssetAtComponentOrigin ? 1 : 0,
-				PreviewSplats.Num() > 0 ? *PreviewSplats[0].Position.ToString() : TEXT("None")));
+				PreviewSplats.Num() > 0 ? *PreviewSplats[0].Position.ToString() : TEXT("GpuPath")));
 		}
 	}
 
-	return new FMobileGaussianSplattingSceneProxy(this, MoveTemp(PreviewSplats));
+	return new FMobileGaussianSplattingSceneProxy(this, MoveTemp(PreviewSplats), GpuProxyData);
 }
 
 FBoxSphereBounds UMobileGaussianSplattingComponent::CalcBounds(const FTransform& LocalToWorld) const

@@ -2,10 +2,12 @@
 
 #include "HAL/IConsoleManager.h"
 #include "Interfaces/IPluginManager.h"
+#include "MobileGaussianSplattingGpuRenderer.h"
 #include "Misc/App.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "RenderCore.h"
+#include "RendererInterface.h"
 #include "ShaderCore.h"
 
 #if PLATFORM_ANDROID
@@ -23,12 +25,13 @@ namespace MobileGS
 	static int32 GEnable = 1;
 	static int32 GDeviceTier = 0;
 	static int32 GDiagnosticsLevel = 1;
-	static int32 GMaxVisibleSplats = 150000;
-	static int32 GMaxResidentBytes = 8 * 1024 * 1024;
+	static int32 GMaxVisibleSplats = 1000000;
+	static int32 GMaxResidentBytes = 32 * 1024 * 1024;
 	static float GMaxProjectedRadius = 64.0f;
 	static float GMinAlpha = 1.0f / 255.0f;
 	static int32 GSortMode = 0;
-	static int32 GRenderBackend = 0;
+	static int32 GRenderBackend = 1;
+	static int32 GGpuDebugMode = 0;
 	static FString GTestAssetPath;
 	static int32 GTransformPath = 0;
 	static float GScreenErrorScale = 640.0f;
@@ -85,7 +88,13 @@ namespace MobileGS
 	static FAutoConsoleVariableRef CVarRenderBackend(
 		TEXT("r.MobileGS.RenderBackend"),
 		GRenderBackend,
-		TEXT("Render backend. -1=legacy dynamic mesh fallback, 0=persistent local vertex buffers, 1=reserved integer texture path."),
+		TEXT("Render backend. -1=legacy dynamic mesh fallback, 0=persistent local vertex buffers, 1=compact GPU procedural expansion."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarGpuDebugMode(
+		TEXT("r.MobileGS.GpuDebugMode"),
+		GGpuDebugMode,
+		TEXT("GPU renderer debug mode. 0=normal, 1=screen-space splat grid, 2=projected-center fixed markers."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarTestAssetPath(
@@ -124,6 +133,7 @@ void FMobileGaussianSplattingRuntimeModule::StartupModule()
 {
 	Breadcrumbs.SetNum(64);
 	RegisterShaderDirectory();
+	RegisterRenderDelegate();
 	LogStartupFacts();
 	AddBreadcrumb(TEXT("MGS-BOOT-010"), TEXT("Startup"), TEXT("Plugin module startup complete"));
 	EmitAndroidLog(TEXT("MGS-BOOT-010"), TEXT("Plugin module startup complete"));
@@ -133,9 +143,36 @@ void FMobileGaussianSplattingRuntimeModule::StartupModule()
 void FMobileGaussianSplattingRuntimeModule::ShutdownModule()
 {
 	AddBreadcrumb(TEXT("MGS-BOOT-090"), TEXT("Shutdown"), TEXT("Plugin module shutdown"));
+	UnregisterRenderDelegate();
 	EmitAndroidLog(TEXT("MGS-BOOT-090"), TEXT("Plugin module shutdown"));
 	WriteSessionJournal(TEXT("MGS-BOOT-090"), TEXT("Plugin module shutdown"));
 	UE_LOG(LogMobileGS, Log, TEXT("MGS-BOOT-090 Plugin module shutdown"));
+}
+
+void FMobileGaussianSplattingRuntimeModule::RegisterRenderDelegate()
+{
+	if (IsRunningCommandlet())
+	{
+		return;
+	}
+
+	IRendererModule& RendererModule = FModuleManager::LoadModuleChecked<IRendererModule>(TEXT("Renderer"));
+	PostOpaqueRenderDelegateHandle = RendererModule.RegisterPostOpaqueRenderDelegate(
+		FPostOpaqueRenderDelegate::CreateStatic(&MobileGS_OnPostOpaqueRender_RenderThread));
+	UE_LOG(LogMobileGSRender, Log, TEXT("MGS-GPU-010 Post-opaque GPU renderer delegate registered"));
+	RecordEvent(TEXT("MGS-GPU-010"), TEXT("Render"), TEXT("Post-opaque GPU renderer delegate registered"));
+}
+
+void FMobileGaussianSplattingRuntimeModule::UnregisterRenderDelegate()
+{
+	if (!PostOpaqueRenderDelegateHandle.IsValid() || !FModuleManager::Get().IsModuleLoaded(TEXT("Renderer")))
+	{
+		return;
+	}
+
+	IRendererModule& RendererModule = FModuleManager::GetModuleChecked<IRendererModule>(TEXT("Renderer"));
+	RendererModule.RemovePostOpaqueRenderDelegate(PostOpaqueRenderDelegateHandle);
+	PostOpaqueRenderDelegateHandle.Reset();
 }
 
 void FMobileGaussianSplattingRuntimeModule::RegisterShaderDirectory()
@@ -158,7 +195,7 @@ void FMobileGaussianSplattingRuntimeModule::LogStartupFacts()
 	const FString ProjectName = FApp::GetProjectName();
 	UE_LOG(LogMobileGS, Log, TEXT("MGS-BOOT-010 Plugin module startup Project=%s Platform=%s"), *ProjectName, *PlatformName);
 	EmitAndroidLog(TEXT("MGS-BOOT-011"), *FString::Printf(TEXT("Project=%s Platform=%s"), *ProjectName, *PlatformName));
-	UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-010 Enable=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d MaxProjectedRadius=%.2f MinAlpha=%.5f SortMode=%d RenderBackend=%d ScreenErrorScale=%.1f DepthBucketSize=%d"),
+	UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-010 Enable=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d MaxProjectedRadius=%.2f MinAlpha=%.5f SortMode=%d RenderBackend=%d GpuDebugMode=%d ScreenErrorScale=%.1f DepthBucketSize=%d"),
 		MobileGS::GEnable,
 		MobileGS::GDeviceTier,
 		MobileGS::GDiagnosticsLevel,
@@ -168,9 +205,10 @@ void FMobileGaussianSplattingRuntimeModule::LogStartupFacts()
 		MobileGS::GMinAlpha,
 		MobileGS::GSortMode,
 		MobileGS::GRenderBackend,
+		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize);
-	EmitAndroidLog(TEXT("MGS-CFG-010"), *FString::Printf(TEXT("Enable=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d SortMode=%d RenderBackend=%d ScreenErrorScale=%.1f DepthBucketSize=%d"),
+	EmitAndroidLog(TEXT("MGS-CFG-010"), *FString::Printf(TEXT("Enable=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d SortMode=%d RenderBackend=%d GpuDebugMode=%d ScreenErrorScale=%.1f DepthBucketSize=%d"),
 		MobileGS::GEnable,
 		MobileGS::GDeviceTier,
 		MobileGS::GDiagnosticsLevel,
@@ -178,6 +216,7 @@ void FMobileGaussianSplattingRuntimeModule::LogStartupFacts()
 		MobileGS::GMaxResidentBytes,
 		MobileGS::GSortMode,
 		MobileGS::GRenderBackend,
+		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize));
 }
@@ -216,7 +255,7 @@ void FMobileGaussianSplattingRuntimeModule::RecordRunSummary(const FString& Summ
 FString FMobileGaussianSplattingRuntimeModule::BuildDiagnosticsSummary() const
 {
 	FString Result;
-	Result += FString::Printf(TEXT("MobileGS Available=1 Enabled=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d SortMode=%d RenderBackend=%d ScreenErrorScale=%.1f DepthBucketSize=%d\n"),
+	Result += FString::Printf(TEXT("MobileGS Available=1 Enabled=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d SortMode=%d RenderBackend=%d GpuDebugMode=%d ScreenErrorScale=%.1f DepthBucketSize=%d\n"),
 		MobileGS::GEnable,
 		MobileGS::GDeviceTier,
 		MobileGS::GDiagnosticsLevel,
@@ -224,6 +263,7 @@ FString FMobileGaussianSplattingRuntimeModule::BuildDiagnosticsSummary() const
 		MobileGS::GMaxResidentBytes,
 		MobileGS::GSortMode,
 		MobileGS::GRenderBackend,
+		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize);
 
@@ -323,11 +363,11 @@ int32 MobileGS_GetMaxVisibleSplats()
 	switch (FMath::Clamp(MobileGS::GDeviceTier, 0, 2))
 	{
 	case 0:
-		return 32768;
+		return 300000;
 	case 1:
-		return 16384;
+		return 1000000;
 	default:
-		return 65536;
+		return 2000000;
 	}
 }
 
@@ -346,9 +386,9 @@ int64 MobileGS_GetMaxResidentBytes()
 	switch (MobileGS_GetDeviceTier())
 	{
 	case 0:
-		return 2ll * 1024ll * 1024ll;
-	case 1:
 		return 16ll * 1024ll * 1024ll;
+	case 1:
+		return 64ll * 1024ll * 1024ll;
 	default:
 		return 64ll * 1024ll * 1024ll;
 	}
@@ -377,6 +417,11 @@ int32 MobileGS_GetTransformPath()
 int32 MobileGS_GetRenderBackend()
 {
 	return MobileGS::GRenderBackend;
+}
+
+int32 MobileGS_GetGpuDebugMode()
+{
+	return MobileGS::GGpuDebugMode;
 }
 
 float MobileGS_GetScreenErrorScale()

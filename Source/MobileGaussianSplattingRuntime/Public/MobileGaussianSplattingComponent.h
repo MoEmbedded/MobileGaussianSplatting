@@ -27,8 +27,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Debug", meta = (ClampMin = "1", ClampMax = "4096"))
 	int32 DebugSplatCount = 96;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering", meta = (ClampMin = "1", ClampMax = "150000"))
-	int32 PreviewSplatDrawLimit = 32768;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering", meta = (ClampMin = "1", ClampMax = "1000000"))
+	int32 PreviewSplatDrawLimit = 1000000;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering")
 	TObjectPtr<UMaterialInterface> SplatMaterial;

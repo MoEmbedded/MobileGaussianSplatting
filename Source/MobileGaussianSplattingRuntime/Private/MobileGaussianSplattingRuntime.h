@@ -24,6 +24,8 @@ public:
 
 private:
 	void RegisterShaderDirectory();
+	void RegisterRenderDelegate();
+	void UnregisterRenderDelegate();
 	void LogStartupFacts();
 	void WriteSessionJournal(const FString& EventId, const FString& Message) const;
 	void WriteRunSummary(const FString& Summary) const;
@@ -41,4 +43,5 @@ private:
 	mutable FCriticalSection BreadcrumbsCriticalSection;
 	TArray<FBreadcrumb> Breadcrumbs;
 	int32 NextBreadcrumbIndex = 0;
+	FDelegateHandle PostOpaqueRenderDelegateHandle;
 };
