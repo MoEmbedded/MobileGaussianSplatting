@@ -1,0 +1,2 @@
+// Placeholder shader include for the Mobile Gaussian Splatting plugin.
+// Real Tier 0 mobile Vulkan shaders will be added behind /Plugin/MobileGaussianSplatting.
