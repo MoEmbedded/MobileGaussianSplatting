@@ -569,6 +569,8 @@ namespace
 		int32 ResidentOverBudgetPages = 0;
 		int32 VisibleBudgetRejectedChunks = 0;
 		int32 AlphaRejected = 0;
+		int32 NeedleRejected = 0;
+		int32 BorderlineNeedles = 0;
 		int32 BudgetRejectedSplats = 0;
 		int32 CandidateChunks = 0;
 		int32 CandidatePages = 0;
@@ -584,6 +586,53 @@ namespace
 		float HighestSelectedScore = 0.0f;
 		float LowestSelectedScore = 0.0f;
 	};
+
+	static FVector3f GetCompactSplatRadii(const UGaussianSplatMobileAsset& Asset, int32 SplatIndex)
+	{
+		const int32 Offset = SplatIndex * Asset.PackedSplatStrideBytes;
+		if (!Asset.PackedSplatData.IsValidIndex(Offset + 11))
+		{
+			return FVector3f::ZeroVector;
+		}
+
+		const float RadiusScale = FMath::Max(0.001f, Asset.PackedRadiusScale);
+		return FVector3f(
+			static_cast<float>(ReadUInt16LE(Asset.PackedSplatData, Offset + 6)) / 65535.0f * RadiusScale,
+			static_cast<float>(ReadUInt16LE(Asset.PackedSplatData, Offset + 8)) / 65535.0f * RadiusScale,
+			static_cast<float>(ReadUInt16LE(Asset.PackedSplatData, Offset + 10)) / 65535.0f * RadiusScale);
+	}
+
+	static float GetEffectiveRankFromRadii(const FVector3f& Radii)
+	{
+		const FVector3f RadiusSq(
+			FMath::Max(Radii.X * Radii.X, 1.0e-10f),
+			FMath::Max(Radii.Y * Radii.Y, 1.0e-10f),
+			FMath::Max(Radii.Z * Radii.Z, 1.0e-10f));
+		const float Sum = FMath::Max(RadiusSq.X + RadiusSq.Y + RadiusSq.Z, 1.0e-10f);
+		const float Qx = RadiusSq.X / Sum;
+		const float Qy = RadiusSq.Y / Sum;
+		const float Qz = RadiusSq.Z / Sum;
+		const float Entropy = -(Qx * FMath::Loge(Qx) + Qy * FMath::Loge(Qy) + Qz * FMath::Loge(Qz));
+		return FMath::Exp(Entropy);
+	}
+
+	static bool IsCompactNeedleSplat(const UGaussianSplatMobileAsset& Asset, int32 SplatIndex, bool& bOutBorderline)
+	{
+		bOutBorderline = false;
+		if (!Asset.HasCompactPayload())
+		{
+			return false;
+		}
+
+		const float EffectiveRank = GetEffectiveRankFromRadii(GetCompactSplatRadii(Asset, SplatIndex));
+		if (EffectiveRank < 1.04f)
+		{
+			return true;
+		}
+
+		bOutBorderline = EffectiveRank < 1.08f;
+		return false;
+	}
 
 	static bool IsChunkVisibleEnough(const UGaussianSplatMobileAsset& Asset, const FGaussianSplatMobileChunk& Chunk)
 	{
@@ -751,6 +800,16 @@ namespace
 				{
 					++Result.AlphaRejected;
 					continue;
+				}
+				bool bBorderlineNeedle = false;
+				if (IsCompactNeedleSplat(Asset, SplatIndex, bBorderlineNeedle))
+				{
+					++Result.NeedleRejected;
+					continue;
+				}
+				if (bBorderlineNeedle)
+				{
+					++Result.BorderlineNeedles;
 				}
 
 				Result.VisibleSplatIndices.Add(SplatIndex);
@@ -1153,7 +1212,7 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 	{
 		if (HasValidMobileSplatAsset())
 		{
-			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
+			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d AlphaRejected=%d NeedleRejected=%d BorderlineNeedles=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
 				Selection.SelectedChunks,
 				Selection.SelectedPages,
 				Selection.CandidateChunks,
@@ -1164,9 +1223,17 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				Selection.ResidentBudgetRejectedChunks,
 				Selection.ResidentOverBudgetPages,
 				Selection.VisibleBudgetRejectedChunks,
+				Selection.AlphaRejected,
+				Selection.NeedleRejected,
+				Selection.BorderlineNeedles,
 				Selection.SelectionMs,
 				MobileGS_GetSortMode(),
 				MobileGS_GetDeviceTier()));
+			Module->RecordEvent(TEXT("MGS-FLT-100"), TEXT("Filter"), FString::Printf(TEXT("NeedlePolicy=EffectiveRankCull NeedleRankCull=1.040 BorderlineRank=1.080 NeedleRejected=%d BorderlineNeedles=%d AlphaRejected=%d VisibleSplats=%d"),
+				Selection.NeedleRejected,
+				Selection.BorderlineNeedles,
+				Selection.AlphaRejected,
+				Selection.VisibleSplatIndices.Num()));
 			Module->RecordEvent(TEXT("MGS-LOD-100"), TEXT("Selection"), FString::Printf(TEXT("BudgetPolicy=ChunkLOD ResidentBudgetBytes=%lld ResidentPageBytes=%lld VisibleBudget=%d BudgetRejectedSplats=%d AlphaRejected=%d HighestScore=%.3f LowestScore=%.3f"),
 				Selection.ResidentBudgetBytes,
 				Selection.ResidentPageBytes,

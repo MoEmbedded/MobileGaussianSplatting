@@ -27,8 +27,8 @@ namespace MobileGS
 	static int32 GDiagnosticsLevel = 1;
 	static int32 GMaxVisibleSplats = 1000000;
 	static int32 GMaxResidentBytes = 32 * 1024 * 1024;
-	static float GMaxProjectedRadius = 64.0f;
-	static float GMinAlpha = 1.0f / 255.0f;
+	static float GMaxProjectedRadius = 32.0f;
+	static float GMinAlpha = 4.0f / 255.0f;
 	static int32 GSortMode = 0;
 	static int32 GRenderBackend = 1;
 	static int32 GGpuDebugMode = 0;

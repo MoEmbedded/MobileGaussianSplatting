@@ -140,6 +140,14 @@ namespace MobileGSImport
 		Payload[Offset + 1] = static_cast<uint8>((Value >> 8) & 0xff);
 	}
 
+	static void WriteUInt32LE(TArray<uint8>& Payload, int32 Offset, uint32 Value)
+	{
+		Payload[Offset] = static_cast<uint8>(Value & 0xff);
+		Payload[Offset + 1] = static_cast<uint8>((Value >> 8) & 0xff);
+		Payload[Offset + 2] = static_cast<uint8>((Value >> 16) & 0xff);
+		Payload[Offset + 3] = static_cast<uint8>((Value >> 24) & 0xff);
+	}
+
 	static uint16 QuantizeToUInt16(double Normalized)
 	{
 		return static_cast<uint16>(FMath::Clamp(FMath::RoundToInt(Normalized * 65535.0), 0, 65535));
@@ -149,6 +157,47 @@ namespace MobileGSImport
 	{
 		const float Normalized = FMath::Clamp(Value * 0.5f + 0.5f, 0.0f, 1.0f);
 		return static_cast<uint8>(FMath::RoundToInt(Normalized * 255.0f));
+	}
+
+	static uint32 PackSmallestThreeQuaternion(const FVector4f& Rotation)
+	{
+		float Q[4] = { Rotation.X, Rotation.Y, Rotation.Z, Rotation.W };
+		int32 Largest = 0;
+		float LargestAbs = FMath::Abs(Q[0]);
+		for (int32 Index = 1; Index < 4; ++Index)
+		{
+			const float AbsValue = FMath::Abs(Q[Index]);
+			if (AbsValue > LargestAbs)
+			{
+				Largest = Index;
+				LargestAbs = AbsValue;
+			}
+		}
+
+		if (Q[Largest] < 0.0f)
+		{
+			for (float& Component : Q)
+			{
+				Component = -Component;
+			}
+		}
+
+		uint32 Packed = static_cast<uint32>(Largest) << 30;
+		int32 OutComponent = 0;
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			if (Index == Largest)
+			{
+				continue;
+			}
+
+			const float Encoded = FMath::Clamp((Q[Index] / FMath::Sqrt(2.0f)) + 0.5f, 0.0f, 1.0f);
+			const uint32 Quantized = static_cast<uint32>(FMath::Clamp(FMath::RoundToInt(Encoded * 1023.0f), 0, 1023));
+			Packed |= Quantized << (20 - OutComponent * 10);
+			++OutComponent;
+		}
+
+		return Packed;
 	}
 
 	static float Sigmoid(float Value)
@@ -369,8 +418,7 @@ namespace MobileGSImport
 		Payload[Offset + 17] = QuantizeSignedUnit(Splat.Rotation.Y);
 		Payload[Offset + 18] = QuantizeSignedUnit(Splat.Rotation.Z);
 		Payload[Offset + 19] = QuantizeSignedUnit(Splat.Rotation.W);
-		WriteUInt16LE(Payload, Offset + 20, 0);
-		WriteUInt16LE(Payload, Offset + 22, 0);
+		WriteUInt32LE(Payload, Offset + 20, PackSmallestThreeQuaternion(Splat.Rotation));
 	}
 
 	static UGaussianSplatMobileAsset* BuildAssetFromDecodedScene(
@@ -522,6 +570,7 @@ namespace MobileGSImport
 			TEXT("QuantizationBits=%d\n")
 			TEXT("PackedStrideBytes=%d\n")
 			TEXT("PackedPayloadBytes=%lld\n")
+			TEXT("RotationPacking=SmallestThree10FallbackSNorm8\n")
 			TEXT("DecodedDebugPayloadBytes=%lld\n")
 			TEXT("PackedRadiusScale=%.3f\n")
 			TEXT("PackedToDecodedRatio=%.3f\n")
