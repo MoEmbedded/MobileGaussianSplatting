@@ -835,6 +835,7 @@ namespace
 
 		Data->Chunks.Reserve(Asset.Chunks.Num());
 		Data->SplatChunkIndices.SetNumZeroed(Data->SourceSplatCount);
+		Data->SplatLocalCenters.SetNumZeroed(Data->SourceSplatCount);
 		for (int32 ChunkIndex = 0; ChunkIndex < Asset.Chunks.Num(); ++ChunkIndex)
 		{
 			const FGaussianSplatMobileChunk& SourceChunk = Asset.Chunks[ChunkIndex];
@@ -852,9 +853,22 @@ namespace
 
 			const int32 FirstSplat = GetChunkGlobalFirstSplat(Asset, SourceChunk);
 			const int32 EndSplat = FMath::Min(FirstSplat + SourceChunk.SplatCount, Data->SplatChunkIndices.Num());
+			const FVector ChunkCenter = FVector(SourceChunk.Bounds.Origin);
+			const FVector ChunkExtent = FVector(SourceChunk.Bounds.BoxExtent).ComponentMax(FVector(0.001));
+			const FVector CenterOffset = bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector;
 			for (int32 SplatIndex = FMath::Max(0, FirstSplat); SplatIndex < EndSplat; ++SplatIndex)
 			{
 				Data->SplatChunkIndices[SplatIndex] = static_cast<uint32>(ChunkIndex);
+				const int32 Offset = SplatIndex * Asset.PackedSplatStrideBytes;
+				if (Asset.PackedSplatData.IsValidIndex(Offset + 5))
+				{
+					const FVector NormalizedPosition(
+						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 0)) / 65535.0,
+						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 2)) / 65535.0,
+						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 4)) / 65535.0);
+					const FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+					Data->SplatLocalCenters[SplatIndex] = FVector3f(CenterLocal);
+				}
 			}
 		}
 

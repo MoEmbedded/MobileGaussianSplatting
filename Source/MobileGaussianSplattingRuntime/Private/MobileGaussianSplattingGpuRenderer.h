@@ -4,6 +4,7 @@
 #include "RenderResource.h"
 
 class FPostOpaqueRenderParameters;
+class FSceneView;
 
 struct FMobileGSGpuChunkInfo
 {
@@ -27,6 +28,7 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	TArray<uint32> PackedSplatWords;
 	TArray<uint32> VisibleSplatIndices;
 	TArray<uint32> SplatChunkIndices;
+	TArray<FVector3f> SplatLocalCenters;
 	TArray<FMobileGSGpuChunkInfo> Chunks;
 
 	mutable FBufferRHIRef PackedSplatBuffer;
@@ -41,7 +43,7 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 
 	bool HasValidCpuData() const;
 	bool IsRHIReady() const;
-	void InitRHI(FRHICommandListBase& RHICmdList) const;
+	void InitRHI(FRHICommandListBase& RHICmdList, const FSceneView& SceneView) const;
 	void ReleaseRHI();
 	int64 GetGpuUploadBytes() const;
 };
