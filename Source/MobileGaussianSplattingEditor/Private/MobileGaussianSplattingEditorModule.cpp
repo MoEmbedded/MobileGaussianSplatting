@@ -4,6 +4,7 @@
 #include "Editor.h"
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
+#include "MaterialDomain.h"
 #include "Materials/MaterialExpressionConstant.h"
 #include "Materials/MaterialExpressionConstant2Vector.h"
 #include "Materials/MaterialExpressionMultiply.h"

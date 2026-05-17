@@ -11,6 +11,8 @@ class UMobileGaussianSplattingPlyFactory : public UFactory
 public:
 	UMobileGaussianSplattingPlyFactory();
 
+	virtual bool FactoryCanImport(const FString& Filename) override;
+
 	virtual UObject* FactoryCreateFile(
 		UClass* InClass,
 		UObject* InParent,

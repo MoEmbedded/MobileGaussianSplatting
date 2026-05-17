@@ -21,9 +21,18 @@ public class MobileGaussianSplattingEditor : ModuleRules
 			{
 				"AssetTools",
 				"EditorFramework",
+				"ImageWrapper",
+				"Json",
 				"MaterialEditor",
 				"UnrealEd"
 			}
 		);
+
+		AddEngineThirdPartyPrivateStaticDependencies(Target, "zlib");
+
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PublicSystemLibraries.Add("windowscodecs.lib");
+		}
 	}
 }
