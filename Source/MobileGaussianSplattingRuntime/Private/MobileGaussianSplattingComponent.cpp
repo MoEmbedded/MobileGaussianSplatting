@@ -533,6 +533,10 @@ namespace
 		const FVector ChunkExtent = FVector(Chunk->Bounds.BoxExtent).ComponentMax(FVector(0.001));
 		const FVector CenterOffset = bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector;
 		OutSplat.Position = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+		if (!Asset.bSourceCoordinatesConvertedToUnreal)
+		{
+			OutSplat.Position = FVector(OutSplat.Position.Z, OutSplat.Position.X, -OutSplat.Position.Y);
+		}
 
 		OutSplat.Radius = GetCompactSplatRadius(Asset, SplatIndex);
 		OutSplat.Color = FLinearColor(FColor(
@@ -822,6 +826,7 @@ namespace
 		Data->SourceSplatCount = static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32));
 		Data->VisibleSplatCount = Selection.VisibleSplatIndices.Num();
 		Data->bCenterAsset = bCenterAssetAtComponentOrigin;
+		Data->bApplySourceToUnrealConversion = !Asset.bSourceCoordinatesConvertedToUnreal;
 
 		const int32 WordCount = Asset.PackedSplatData.Num() / static_cast<int32>(sizeof(uint32));
 		Data->PackedSplatWords.SetNumUninitialized(WordCount);
@@ -866,7 +871,11 @@ namespace
 						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 0)) / 65535.0,
 						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 2)) / 65535.0,
 						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 4)) / 65535.0);
-					const FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+					FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+					if (!Asset.bSourceCoordinatesConvertedToUnreal)
+					{
+						CenterLocal = FVector(CenterLocal.Z, CenterLocal.X, -CenterLocal.Y);
+					}
 					Data->SplatLocalCenters[SplatIndex] = FVector3f(CenterLocal);
 				}
 			}
@@ -915,6 +924,7 @@ namespace
 			TEXT("PayloadFormat=%d\n")
 			TEXT("HasCompactPayload=%d\n")
 			TEXT("SourceHasRotation=%d\n")
+			TEXT("SourceCoordinatesConvertedToUnreal=%d\n")
 			TEXT("DeviceTier=%d\n")
 			TEXT("RenderBackend=%d\n")
 			TEXT("SortMode=%d\n")
@@ -957,6 +967,7 @@ namespace
 			static_cast<int32>(Asset.PayloadFormat),
 			Asset.HasCompactPayload() ? 1 : 0,
 			Asset.bSourceHasRotation ? 1 : 0,
+			Asset.bSourceCoordinatesConvertedToUnreal ? 1 : 0,
 			MobileGS_GetDeviceTier(),
 			MobileGS_GetRenderBackend(),
 			MobileGS_GetSortMode(),
@@ -1065,13 +1076,15 @@ void UMobileGaussianSplattingComponent::OnRegister()
 			MobileSplatAsset->Chunks.Num());
 		if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
 		{
-			Module->RecordEvent(TEXT("MGS-AST-040"), TEXT("Asset"), FString::Printf(TEXT("PayloadFormat=%d CompactBytes=%d PackedBytes=%lld Stride=%d HasCompact=%d HasRotation=%d DecodedDebugBytes=%lld"),
+			Module->RecordEvent(TEXT("MGS-AST-040"), TEXT("Asset"), FString::Printf(TEXT("PayloadFormat=%d CompactBytes=%d PackedBytes=%lld Stride=%d HasCompact=%d HasRotation=%d SourceCoordsConverted=%d LegacyRuntimeConvert=%d DecodedDebugBytes=%lld"),
 				static_cast<int32>(MobileSplatAsset->PayloadFormat),
 				MobileSplatAsset->PackedSplatData.Num(),
 				MobileSplatAsset->GetEstimatedPackedPayloadBytes(),
 				MobileSplatAsset->PackedSplatStrideBytes,
 				MobileSplatAsset->HasCompactPayload() ? 1 : 0,
 				MobileSplatAsset->bSourceHasRotation ? 1 : 0,
+				MobileSplatAsset->bSourceCoordinatesConvertedToUnreal ? 1 : 0,
+				MobileSplatAsset->bSourceCoordinatesConvertedToUnreal ? 0 : 1,
 				MobileSplatAsset->DecodedDebugPayloadBytes));
 		}
 	}

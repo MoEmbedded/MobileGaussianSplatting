@@ -47,6 +47,7 @@ namespace
 			SHADER_PARAMETER(uint32, SourceSplatCount)
 			SHADER_PARAMETER(uint32, VisibleSplatCount)
 			SHADER_PARAMETER(uint32, DebugMode)
+			SHADER_PARAMETER(uint32, bApplySourceToUnrealConversion)
 		END_SHADER_PARAMETER_STRUCT()
 
 		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -173,6 +174,7 @@ namespace
 		VSParameters.SourceSplatCount = FMath::Max(0, ProxyData.SourceSplatCount);
 		VSParameters.VisibleSplatCount = FMath::Max(0, ProxyData.VisibleSplatCount);
 		VSParameters.DebugMode = FMath::Max(0, MobileGS_GetGpuDebugMode());
+		VSParameters.bApplySourceToUnrealConversion = ProxyData.bApplySourceToUnrealConversion ? 1u : 0u;
 		SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), VSParameters);
 
 		FMobileGSSplatPS::FParameters PSParameters;

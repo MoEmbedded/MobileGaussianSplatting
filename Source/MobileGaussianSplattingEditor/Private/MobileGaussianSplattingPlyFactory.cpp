@@ -21,7 +21,7 @@
 namespace MobileGSImport
 {
 	static constexpr float SH0 = 0.28209479177387814f;
-	static constexpr int32 MobileAssetVersion = 4;
+	static constexpr int32 MobileAssetVersion = 5;
 	static constexpr int32 QuantizationBits = 16;
 	static constexpr int32 PackedSplatStrideBytes = 24;
 	static constexpr int32 SplatsPerPage = 65536;
@@ -169,6 +169,29 @@ namespace MobileGSImport
 			return FVector4f(0.0f, 0.0f, 0.0f, 1.0f);
 		}
 		return FVector4f(X / Length, Y / Length, Z / Length, W / Length);
+	}
+
+	static FVector3f ConvertSourcePositionToUnreal(const FVector3f& SourcePosition)
+	{
+		// 3DGS/web-viewer convention: Z+ forward, X+ right, Y- up.
+		// Unreal convention: X+ forward, Y+ right, Z+ up.
+		return FVector3f(SourcePosition.Z, SourcePosition.X, -SourcePosition.Y);
+	}
+
+	static FVector3f ConvertSourceScaleToUnreal(const FVector3f& SourceScale)
+	{
+		return FVector3f(SourceScale.Z, SourceScale.X, SourceScale.Y);
+	}
+
+	static FVector4f ConvertSourceRotationToUnreal(const FVector4f& SourceRotation)
+	{
+		// The axis remap above swaps handedness. To keep the covariance orientation
+		// equivalent, negate the quaternion imaginary terms while remapping axes.
+		return NormalizeQuaternionOrIdentity(
+			-SourceRotation.Z,
+			-SourceRotation.X,
+			SourceRotation.Y,
+			SourceRotation.W);
 	}
 
 	static int32 PlyTypeSize(const FString& Type)
@@ -370,6 +393,7 @@ namespace MobileGSImport
 		Asset->SourcePropertyCount = Scene.SourcePropertyCount;
 		Asset->SourceToUnrealScale = 100.0f;
 		Asset->bSourceHasRotation = Scene.bHasRotation;
+		Asset->bSourceCoordinatesConvertedToUnreal = true;
 		Asset->bKeepsDecodedDebugSplats = false;
 		Asset->Splats.Reset(Scene.Splats.Num());
 		Asset->PackedSplatData.SetNumZeroed(static_cast<int32>(Asset->PackedPayloadBytes));
@@ -377,13 +401,17 @@ namespace MobileGSImport
 		FBox Bounds(EForceInit::ForceInit);
 		for (const FDecodedSplat& Decoded : Scene.Splats)
 		{
+			const FVector3f UnrealPosition = ConvertSourcePositionToUnreal(Decoded.Position);
+			const FVector3f UnrealScale = ConvertSourceScaleToUnreal(Decoded.Scale);
+			const FVector4f UnrealRotation = ConvertSourceRotationToUnreal(Decoded.Rotation);
+
 			FGaussianSplatMobilePackedSplat& Splat = Asset->Splats.AddDefaulted_GetRef();
-			Splat.Position = FVector3f(Decoded.Position * Asset->SourceToUnrealScale);
-			Splat.ChunkRelativeRadii = ClampScaleToMobileRadii(Decoded.Scale, Asset->SourceToUnrealScale);
+			Splat.Position = FVector3f(UnrealPosition * Asset->SourceToUnrealScale);
+			Splat.ChunkRelativeRadii = ClampScaleToMobileRadii(UnrealScale, Asset->SourceToUnrealScale);
 			Splat.Opacity = FMath::Clamp(Decoded.Opacity, 0.0f, 1.0f);
 			Splat.Color = ToPackedColor(Decoded.Color, Splat.Opacity);
 			Splat.Radius = FMath::Clamp(FMath::Max3(Splat.ChunkRelativeRadii.X, Splat.ChunkRelativeRadii.Y, Splat.ChunkRelativeRadii.Z), 1.0f, 32.0f);
-			Splat.Rotation = NormalizeQuaternionOrIdentity(Decoded.Rotation.X, Decoded.Rotation.Y, Decoded.Rotation.Z, Decoded.Rotation.W);
+			Splat.Rotation = UnrealRotation;
 			Bounds += FVector(Splat.Position);
 		}
 		Asset->AssetBounds = FBoxSphereBounds(Bounds);
@@ -481,6 +509,8 @@ namespace MobileGSImport
 			TEXT("MobileSplats=%lld\n")
 			TEXT("SourceProperties=%d\n")
 			TEXT("HasRotation=%d\n")
+			TEXT("SourceCoordinatesConvertedToUnreal=%d\n")
+			TEXT("SourceCoordinateConversion=Z_X_NegY_Position_NegZ_NegX_Y_Quat\n")
 			TEXT("DroppedShBands=%d\n")
 			TEXT("Pages=%d\n")
 			TEXT("Chunks=%d\n")
@@ -507,6 +537,7 @@ namespace MobileGSImport
 			Asset->MobileSplatCount,
 			Scene.SourcePropertyCount,
 			Scene.bHasRotation ? 1 : 0,
+			Asset->bSourceCoordinatesConvertedToUnreal ? 1 : 0,
 			Scene.DroppedShBands,
 			Asset->Pages.Num(),
 			Asset->Chunks.Num(),

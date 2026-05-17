@@ -96,7 +96,7 @@ class MOBILEGAUSSIANSPLATTINGRUNTIME_API UGaussianSplatMobileAsset : public UDat
 
 public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Mobile GS")
-	int32 AssetVersion = 4;
+	int32 AssetVersion = 5;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Mobile GS")
 	EGaussianSplatMobilePayloadFormat PayloadFormat = EGaussianSplatMobilePayloadFormat::None;
@@ -142,6 +142,9 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Mobile GS")
 	bool bSourceHasRotation = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Mobile GS")
+	bool bSourceCoordinatesConvertedToUnreal = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Mobile GS")
 	bool bKeepsDecodedDebugSplats = true;

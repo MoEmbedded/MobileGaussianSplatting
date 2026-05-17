@@ -22,6 +22,7 @@ uint PackedSplatStrideWords;
 uint SourceSplatCount;
 uint VisibleSplatCount;
 uint DebugMode;
+uint bApplySourceToUnrealConversion;
 
 struct FMobileGSVSOutput
 {
@@ -58,6 +59,21 @@ float4 DecodeQuat(uint Word)
 float3 RotateByQuat(float4 Q, float3 V)
 {
 	return V + 2.0 * cross(Q.xyz, cross(Q.xyz, V) + Q.w * V);
+}
+
+float3 ConvertSourcePositionToUnreal(float3 SourcePosition)
+{
+	return float3(SourcePosition.z, SourcePosition.x, -SourcePosition.y);
+}
+
+float3 ConvertSourceScaleToUnreal(float3 SourceScale)
+{
+	return float3(SourceScale.z, SourceScale.x, SourceScale.y);
+}
+
+float4 ConvertSourceRotationToUnreal(float4 SourceRotation)
+{
+	return normalize(float4(-SourceRotation.z, -SourceRotation.x, SourceRotation.y, SourceRotation.w));
 }
 
 float4 ClipFromLocal(float3 LocalPosition)
@@ -160,6 +176,11 @@ FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_Insta
 		DecodeUNorm16(ReadUInt16(W2, 16))) * PackedRadiusScale;
 
 	float3 CenterLocal = Chunk.OriginRadius.xyz + ((NormalizedPosition * 2.0) - 1.0) * max(Chunk.ExtentPage.xyz, float3(0.001, 0.001, 0.001)) - AssetCenter;
+	if (bApplySourceToUnrealConversion != 0u)
+	{
+		CenterLocal = ConvertSourcePositionToUnreal(CenterLocal);
+		Radii = ConvertSourceScaleToUnreal(Radii);
+	}
 	float4 CenterClip = ClipFromLocal(CenterLocal);
 
 	if (DebugMode == 2u)
@@ -190,6 +211,10 @@ FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_Insta
 	}
 
 	float4 Q = DecodeQuat(W4);
+	if (bApplySourceToUnrealConversion != 0u)
+	{
+		Q = ConvertSourceRotationToUnreal(Q);
+	}
 	float3 AxisLocalX = RotateByQuat(Q, float3(1.0, 0.0, 0.0)) * Radii.x;
 	float3 AxisLocalY = RotateByQuat(Q, float3(0.0, 1.0, 0.0)) * Radii.y;
 	float3 AxisLocalZ = RotateByQuat(Q, float3(0.0, 0.0, 1.0)) * Radii.z;

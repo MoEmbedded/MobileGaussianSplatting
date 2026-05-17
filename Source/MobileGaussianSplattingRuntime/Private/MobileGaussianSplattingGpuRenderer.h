@@ -24,6 +24,7 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	int32 SourceSplatCount = 0;
 	int32 VisibleSplatCount = 0;
 	bool bCenterAsset = true;
+	bool bApplySourceToUnrealConversion = false;
 
 	TArray<uint32> PackedSplatWords;
 	TArray<uint32> VisibleSplatIndices;
