@@ -36,6 +36,10 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	mutable FShaderResourceViewRHIRef PackedSplatBufferSRV;
 	mutable FBufferRHIRef VisibleIndexBuffer;
 	mutable FShaderResourceViewRHIRef VisibleIndexBufferSRV;
+	mutable FVector LastSortViewOrigin = FVector::ZeroVector;
+	mutable FVector LastSortViewDirection = FVector::ZeroVector;
+	mutable FMatrix44f LastSortLocalToWorld = FMatrix44f::Identity;
+	mutable bool bVisibleIndexBufferSorted = false;
 	mutable FBufferRHIRef SplatChunkIndexBuffer;
 	mutable FShaderResourceViewRHIRef SplatChunkIndexBufferSRV;
 	mutable FBufferRHIRef ChunkBuffer;
@@ -45,6 +49,8 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	bool HasValidCpuData() const;
 	bool IsRHIReady() const;
 	void InitRHI(FRHICommandListBase& RHICmdList, const FSceneView& SceneView) const;
+	void UpdateVisibleIndexBufferRHI(FRHICommandListBase& RHICmdList, const FSceneView& SceneView) const;
+	void UpdateLocalToWorld_RenderThread(const FMatrix& InLocalToWorld);
 	void ReleaseRHI();
 	int64 GetGpuUploadBytes() const;
 };

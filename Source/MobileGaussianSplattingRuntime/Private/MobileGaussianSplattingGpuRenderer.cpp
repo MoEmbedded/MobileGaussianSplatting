@@ -214,35 +214,31 @@ bool FMobileGSGpuProxyData::IsRHIReady() const
 
 void FMobileGSGpuProxyData::InitRHI(FRHICommandListBase& RHICmdList, const FSceneView& SceneView) const
 {
-	if (IsRHIReady() || !HasValidCpuData())
+	if (!HasValidCpuData())
 	{
 		return;
 	}
 
-	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.PackedSplatWords"), PackedSplatWords, PackedSplatBuffer, PackedSplatBufferSRV);
-
-	TArray<uint32> SortedVisibleSplatIndices = VisibleSplatIndices;
-	if (SplatLocalCenters.Num() >= SourceSplatCount && SortedVisibleSplatIndices.Num() > 1)
+	if (!PackedSplatBufferSRV.IsValid())
 	{
-		const FMatrix LocalToClip = FMatrix(LocalToWorld) * SceneView.ViewMatrices.GetViewProjectionMatrix();
-		SortedVisibleSplatIndices.Sort([this, &LocalToClip](uint32 LeftIndex, uint32 RightIndex)
-		{
-			const FVector3f LeftCenter = SplatLocalCenters.IsValidIndex(static_cast<int32>(LeftIndex))
-				? SplatLocalCenters[static_cast<int32>(LeftIndex)]
-				: FVector3f::ZeroVector;
-			const FVector3f RightCenter = SplatLocalCenters.IsValidIndex(static_cast<int32>(RightIndex))
-				? SplatLocalCenters[static_cast<int32>(RightIndex)]
-				: FVector3f::ZeroVector;
-			const FVector4 LeftClip = LocalToClip.TransformFVector4(FVector4(FVector(LeftCenter), 1.0));
-			const FVector4 RightClip = LocalToClip.TransformFVector4(FVector4(FVector(RightCenter), 1.0));
-			return LeftClip.W > RightClip.W;
-		});
+		CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.PackedSplatWords"), PackedSplatWords, PackedSplatBuffer, PackedSplatBufferSRV);
 	}
 
-	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.VisibleSplatIndices"), SortedVisibleSplatIndices, VisibleIndexBuffer, VisibleIndexBufferSRV);
-	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.SplatChunkIndices"), SplatChunkIndices, SplatChunkIndexBuffer, SplatChunkIndexBufferSRV);
-	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.ChunkData"), Chunks, ChunkBuffer, ChunkBufferSRV);
+	UpdateVisibleIndexBufferRHI(RHICmdList, SceneView);
 
+	if (!SplatChunkIndexBufferSRV.IsValid())
+	{
+		CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.SplatChunkIndices"), SplatChunkIndices, SplatChunkIndexBuffer, SplatChunkIndexBufferSRV);
+	}
+	if (!ChunkBufferSRV.IsValid())
+	{
+		CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.ChunkData"), Chunks, ChunkBuffer, ChunkBufferSRV);
+	}
+
+	if (IndexBuffer.IsValid())
+	{
+		return;
+	}
 	const uint16 Indices[6] = { 0, 1, 2, 1, 3, 2 };
 	FRHIBufferCreateDesc IndexDesc = FRHIBufferCreateDesc::Create(
 		TEXT("MobileGS.QuadIndexBuffer"),
@@ -256,12 +252,75 @@ void FMobileGSGpuProxyData::InitRHI(FRHICommandListBase& RHICmdList, const FScen
 	RHICmdList.UnlockBuffer(IndexBuffer);
 }
 
+void FMobileGSGpuProxyData::UpdateVisibleIndexBufferRHI(FRHICommandListBase& RHICmdList, const FSceneView& SceneView) const
+{
+	if (!HasValidCpuData())
+	{
+		return;
+	}
+
+	const FVector ViewOrigin = SceneView.ViewMatrices.GetViewOrigin();
+	const FVector ViewDirection = SceneView.GetViewDirection().GetSafeNormal();
+	const FMatrix CurrentLocalToWorld(LocalToWorld);
+	const bool bViewChanged =
+		!bVisibleIndexBufferSorted
+		|| !VisibleIndexBufferSRV.IsValid()
+		|| !ViewOrigin.Equals(LastSortViewOrigin, 0.5)
+		|| !ViewDirection.Equals(LastSortViewDirection, 0.001)
+		|| !FMatrix(LastSortLocalToWorld).Equals(CurrentLocalToWorld, 0.001);
+
+	if (!bViewChanged)
+	{
+		return;
+	}
+
+	TArray<uint32> SortedVisibleSplatIndices = VisibleSplatIndices;
+	if (SplatLocalCenters.Num() >= SourceSplatCount && SortedVisibleSplatIndices.Num() > 1)
+	{
+		const FVector SortViewOrigin = ViewOrigin;
+		const FMatrix SortLocalToWorld = CurrentLocalToWorld;
+		SortedVisibleSplatIndices.Sort([this, &SortViewOrigin, &SortLocalToWorld](uint32 LeftIndex, uint32 RightIndex)
+		{
+			const FVector3f LeftCenter = SplatLocalCenters.IsValidIndex(static_cast<int32>(LeftIndex))
+				? SplatLocalCenters[static_cast<int32>(LeftIndex)]
+				: FVector3f::ZeroVector;
+			const FVector3f RightCenter = SplatLocalCenters.IsValidIndex(static_cast<int32>(RightIndex))
+				? SplatLocalCenters[static_cast<int32>(RightIndex)]
+				: FVector3f::ZeroVector;
+			const FVector LeftWorld = SortLocalToWorld.TransformPosition(FVector(LeftCenter));
+			const FVector RightWorld = SortLocalToWorld.TransformPosition(FVector(RightCenter));
+			const double LeftDistanceSq = FVector::DistSquared(LeftWorld, SortViewOrigin);
+			const double RightDistanceSq = FVector::DistSquared(RightWorld, SortViewOrigin);
+			return LeftDistanceSq > RightDistanceSq;
+		});
+	}
+
+	VisibleIndexBuffer.SafeRelease();
+	VisibleIndexBufferSRV.SafeRelease();
+	CreateStructuredBufferFromArray(RHICmdList, TEXT("MobileGS.VisibleSplatIndices"), SortedVisibleSplatIndices, VisibleIndexBuffer, VisibleIndexBufferSRV);
+	LastSortViewOrigin = ViewOrigin;
+	LastSortViewDirection = ViewDirection;
+	LastSortLocalToWorld = LocalToWorld;
+	bVisibleIndexBufferSorted = true;
+}
+
+void FMobileGSGpuProxyData::UpdateLocalToWorld_RenderThread(const FMatrix& InLocalToWorld)
+{
+	const FMatrix44f NewLocalToWorld(InLocalToWorld);
+	if (!FMatrix(LocalToWorld).Equals(InLocalToWorld, 0.001))
+	{
+		LocalToWorld = NewLocalToWorld;
+		bVisibleIndexBufferSorted = false;
+	}
+}
+
 void FMobileGSGpuProxyData::ReleaseRHI()
 {
 	PackedSplatBuffer.SafeRelease();
 	PackedSplatBufferSRV.SafeRelease();
 	VisibleIndexBuffer.SafeRelease();
 	VisibleIndexBufferSRV.SafeRelease();
+	bVisibleIndexBufferSorted = false;
 	SplatChunkIndexBuffer.SafeRelease();
 	SplatChunkIndexBufferSRV.SafeRelease();
 	ChunkBuffer.SafeRelease();

@@ -131,6 +131,10 @@ namespace
 
 				if (bUseGpuExpansion)
 				{
+					if (GpuProxyData.IsValid())
+					{
+						GpuProxyData->UpdateLocalToWorld_RenderThread(GetLocalToWorld());
+					}
 					continue;
 				}
 
