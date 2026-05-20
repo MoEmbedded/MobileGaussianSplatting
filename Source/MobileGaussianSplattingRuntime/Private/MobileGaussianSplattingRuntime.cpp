@@ -22,14 +22,59 @@ DEFINE_LOG_CATEGORY(LogMobileGSObs);
 
 namespace MobileGS
 {
+	enum class EQualityProfile : int32
+	{
+		Low = 0,
+		Balanced = 1,
+		Quality = 2,
+		DebugMax = 3,
+		Adaptive60 = 4
+	};
+
+	enum class ESortPolicy : int32
+	{
+		ChunkOrder = 0,
+		ViewThreshold = 1,
+		EveryFrameHighQuality = 2
+	};
+
+	struct FEffectivePolicy
+	{
+		int32 QualityProfile = 4;
+		int32 DeviceTier = 0;
+		int32 VisibleSplats = 500000;
+		int64 ResidentBytes = 32ll * 1024ll * 1024ll;
+		float MaxProjectedRadius = 32.0f;
+		float MinAlpha = 4.0f / 255.0f;
+		float MinContribution = 2.0f;
+		float MinPixelRadius = 0.5f;
+		float SplatScale = 1.0f;
+		float MaxOverdrawProxy = 9000000.0f;
+		int32 SortPolicy = 1;
+		float SortMinIntervalMs = 250.0f;
+		float SortViewAngleThresholdDeg = 2.0f;
+		float SortViewDistanceThreshold = 20.0f;
+		float SortActorTransformThreshold = 1.0f;
+	};
+
 	static int32 GEnable = 1;
 	static int32 GDeviceTier = 0;
 	static int32 GDiagnosticsLevel = 1;
-	static int32 GMaxVisibleSplats = 1000000;
-	static int32 GMaxResidentBytes = 32 * 1024 * 1024;
-	static float GMaxProjectedRadius = 32.0f;
-	static float GMinAlpha = 4.0f / 255.0f;
+	static int32 GQualityProfile = 4;
+	static int32 GMaxVisibleSplats = 0;
+	static int32 GMaxResidentBytes = 0;
+	static float GMaxProjectedRadius = 0.0f;
+	static float GMinAlpha = -1.0f;
+	static float GMinContribution = -1.0f;
+	static float GMinPixelRadius = -1.0f;
+	static float GSplatScale = 0.0f;
+	static float GMaxOverdrawProxy = 0.0f;
 	static int32 GSortMode = 0;
+	static int32 GSortPolicy = 1;
+	static float GSortMinIntervalMs = 250.0f;
+	static float GSortViewAngleThresholdDeg = 2.0f;
+	static float GSortViewDistanceThreshold = 20.0f;
+	static float GSortActorTransformThreshold = 1.0f;
 	static int32 GRenderBackend = 1;
 	static int32 GGpuDebugMode = 0;
 	static FString GTestAssetPath;
@@ -55,34 +100,94 @@ namespace MobileGS
 		TEXT("Mobile GS diagnostics level. 0=off, 1=default, 2=investigate, 3=verbose, 4=trace."),
 		ECVF_Default);
 
+	static FAutoConsoleVariableRef CVarQualityProfile(
+		TEXT("r.MobileGS.QualityProfile"),
+		GQualityProfile,
+		TEXT("Runtime quality profile. 0=Low, 1=Balanced, 2=Quality, 3=DebugMax, 4=Adaptive60."),
+		ECVF_Default);
+
 	static FAutoConsoleVariableRef CVarMaxVisibleSplats(
 		TEXT("r.MobileGS.MaxVisibleSplats"),
 		GMaxVisibleSplats,
-		TEXT("Hard visible splat budget used by the Tier 0 renderer path. <=0 uses the device-tier preset."),
+		TEXT("Hard visible splat budget used by the Tier 0 renderer path. <=0 uses the active quality profile."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarMaxResidentBytes(
 		TEXT("r.MobileGS.MaxResidentBytes"),
 		GMaxResidentBytes,
-		TEXT("Maximum resident compact page bytes owned by Mobile GS. <=0 uses the device-tier preset."),
+		TEXT("Maximum resident compact page bytes owned by Mobile GS. <=0 uses the active quality profile."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarMaxProjectedRadius(
 		TEXT("r.MobileGS.MaxProjectedRadius"),
 		GMaxProjectedRadius,
-		TEXT("Maximum projected splat radius in pixels before Tier 0 clamps or discards."),
+		TEXT("Maximum projected splat radius in pixels before Tier 0 clamps or discards. <=0 uses the active quality profile."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarMinAlpha(
 		TEXT("r.MobileGS.MinAlpha"),
 		GMinAlpha,
-		TEXT("Minimum alpha threshold for low-tier splat discard."),
+		TEXT("Minimum alpha threshold for low-tier splat discard. <0 uses the active quality profile."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarMinContribution(
+		TEXT("r.MobileGS.MinContribution"),
+		GMinContribution,
+		TEXT("Minimum projected contribution threshold. <0 uses the active quality profile."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarMinPixelRadius(
+		TEXT("r.MobileGS.MinPixelRadius"),
+		GMinPixelRadius,
+		TEXT("Minimum projected splat radius in pixels. <0 uses the active quality profile."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSplatScale(
+		TEXT("r.MobileGS.SplatScale"),
+		GSplatScale,
+		TEXT("Global projected splat footprint scale. <=0 uses the active quality profile."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarMaxOverdrawProxy(
+		TEXT("r.MobileGS.MaxOverdrawProxy"),
+		GMaxOverdrawProxy,
+		TEXT("Soft visible selection overdraw proxy budget. <=0 uses the active quality profile."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarSortMode(
 		TEXT("r.MobileGS.SortMode"),
 		GSortMode,
 		TEXT("Sort mode. 0=budgeted importance, 1=coarse depth buckets, 2=near-to-far budget fill, 3=full-sort placeholder high tier."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSortPolicy(
+		TEXT("r.MobileGS.SortPolicy"),
+		GSortPolicy,
+		TEXT("GPU visible-index sort policy. 0=keep chunk order, 1=view-threshold sort, 2=sort every frame/high quality."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSortMinIntervalMs(
+		TEXT("r.MobileGS.SortMinIntervalMs"),
+		GSortMinIntervalMs,
+		TEXT("Minimum time between threshold-based visible-index sort rebuilds."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSortViewAngleThresholdDeg(
+		TEXT("r.MobileGS.SortViewAngleThresholdDeg"),
+		GSortViewAngleThresholdDeg,
+		TEXT("View direction angle delta in degrees that triggers threshold sort rebuild."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSortViewDistanceThreshold(
+		TEXT("r.MobileGS.SortViewDistanceThreshold"),
+		GSortViewDistanceThreshold,
+		TEXT("View origin movement in Unreal units that triggers threshold sort rebuild."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarSortActorTransformThreshold(
+		TEXT("r.MobileGS.SortActorTransformThreshold"),
+		GSortActorTransformThreshold,
+		TEXT("Component transform translation delta in Unreal units that triggers threshold sort rebuild."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarRenderBackend(
@@ -120,6 +225,124 @@ namespace MobileGS
 		GDepthBucketSize,
 		TEXT("Coarse local-depth bucket size used for chunk ordering. Larger buckets reduce ordering churn."),
 		ECVF_Default);
+
+	static FEffectivePolicy GetProfileDefaults()
+	{
+		FEffectivePolicy Policy;
+		Policy.QualityProfile = FMath::Clamp(GQualityProfile, 0, 4);
+		Policy.DeviceTier = FMath::Clamp(GDeviceTier, 0, 2);
+
+		switch (Policy.QualityProfile)
+		{
+		case static_cast<int32>(EQualityProfile::Low):
+			Policy.VisibleSplats = 250000;
+			Policy.ResidentBytes = 16ll * 1024ll * 1024ll;
+			Policy.MaxProjectedRadius = 24.0f;
+			Policy.MinAlpha = 6.0f / 255.0f;
+			Policy.MinContribution = 3.0f;
+			Policy.MinPixelRadius = 0.75f;
+			Policy.SplatScale = 0.90f;
+			Policy.MaxOverdrawProxy = 4500000.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::ChunkOrder);
+			Policy.SortMinIntervalMs = 500.0f;
+			Policy.SortViewAngleThresholdDeg = 8.0f;
+			Policy.SortViewDistanceThreshold = 80.0f;
+			break;
+		case static_cast<int32>(EQualityProfile::Quality):
+			Policy.VisibleSplats = 1000000;
+			Policy.ResidentBytes = 64ll * 1024ll * 1024ll;
+			Policy.MaxProjectedRadius = 48.0f;
+			Policy.MinAlpha = 2.0f / 255.0f;
+			Policy.MinContribution = 1.0f;
+			Policy.MinPixelRadius = 0.25f;
+			Policy.SplatScale = 1.0f;
+			Policy.MaxOverdrawProxy = 14000000.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::ViewThreshold);
+			Policy.SortMinIntervalMs = 125.0f;
+			Policy.SortViewAngleThresholdDeg = 1.0f;
+			Policy.SortViewDistanceThreshold = 10.0f;
+			break;
+		case static_cast<int32>(EQualityProfile::DebugMax):
+			Policy.VisibleSplats = 2000000;
+			Policy.ResidentBytes = 128ll * 1024ll * 1024ll;
+			Policy.MaxProjectedRadius = 64.0f;
+			Policy.MinAlpha = 1.0f / 255.0f;
+			Policy.MinContribution = 0.5f;
+			Policy.MinPixelRadius = 0.0f;
+			Policy.SplatScale = 1.0f;
+			Policy.MaxOverdrawProxy = 0.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::EveryFrameHighQuality);
+			Policy.SortMinIntervalMs = 0.0f;
+			Policy.SortViewAngleThresholdDeg = 0.0f;
+			Policy.SortViewDistanceThreshold = 0.0f;
+			break;
+		case static_cast<int32>(EQualityProfile::Adaptive60):
+			Policy.VisibleSplats = Policy.DeviceTier == 0 ? 500000 : (Policy.DeviceTier == 1 ? 750000 : 1000000);
+			Policy.ResidentBytes = Policy.DeviceTier == 0 ? 32ll * 1024ll * 1024ll : 64ll * 1024ll * 1024ll;
+			Policy.MaxProjectedRadius = Policy.DeviceTier == 0 ? 32.0f : 40.0f;
+			Policy.MinAlpha = Policy.DeviceTier == 0 ? 4.0f / 255.0f : 3.0f / 255.0f;
+			Policy.MinContribution = Policy.DeviceTier == 0 ? 2.0f : 1.5f;
+			Policy.MinPixelRadius = Policy.DeviceTier == 0 ? 0.5f : 0.35f;
+			Policy.SplatScale = 1.0f;
+			Policy.MaxOverdrawProxy = Policy.DeviceTier == 0 ? 9000000.0f : 12000000.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::ViewThreshold);
+			break;
+		case static_cast<int32>(EQualityProfile::Balanced):
+		default:
+			Policy.VisibleSplats = 500000;
+			Policy.ResidentBytes = 32ll * 1024ll * 1024ll;
+			Policy.MaxProjectedRadius = 32.0f;
+			Policy.MinAlpha = 4.0f / 255.0f;
+			Policy.MinContribution = 2.0f;
+			Policy.MinPixelRadius = 0.5f;
+			Policy.SplatScale = 1.0f;
+			Policy.MaxOverdrawProxy = 9000000.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::ViewThreshold);
+			break;
+		}
+
+		return Policy;
+	}
+
+	static FEffectivePolicy GetEffectivePolicy()
+	{
+		FEffectivePolicy Policy = GetProfileDefaults();
+		Policy.VisibleSplats = GMaxVisibleSplats > 0 ? GMaxVisibleSplats : Policy.VisibleSplats;
+		Policy.ResidentBytes = GMaxResidentBytes > 0 ? GMaxResidentBytes : Policy.ResidentBytes;
+		Policy.MaxProjectedRadius = GMaxProjectedRadius > 0.0f ? GMaxProjectedRadius : Policy.MaxProjectedRadius;
+		Policy.MinAlpha = GMinAlpha >= 0.0f ? GMinAlpha : Policy.MinAlpha;
+		Policy.MinContribution = GMinContribution >= 0.0f ? GMinContribution : Policy.MinContribution;
+		Policy.MinPixelRadius = GMinPixelRadius >= 0.0f ? GMinPixelRadius : Policy.MinPixelRadius;
+		Policy.SplatScale = GSplatScale > 0.0f ? GSplatScale : Policy.SplatScale;
+		Policy.MaxOverdrawProxy = GMaxOverdrawProxy > 0.0f ? GMaxOverdrawProxy : Policy.MaxOverdrawProxy;
+		Policy.SortPolicy = FMath::Clamp(GSortPolicy, 0, 2);
+		Policy.SortMinIntervalMs = FMath::Max(0.0f, GSortMinIntervalMs);
+		Policy.SortViewAngleThresholdDeg = FMath::Max(0.0f, GSortViewAngleThresholdDeg);
+		Policy.SortViewDistanceThreshold = FMath::Max(0.0f, GSortViewDistanceThreshold);
+		Policy.SortActorTransformThreshold = FMath::Max(0.0f, GSortActorTransformThreshold);
+		return Policy;
+	}
+
+	static FString BuildEffectivePolicyString()
+	{
+		const FEffectivePolicy Policy = GetEffectivePolicy();
+		return FString::Printf(TEXT("QualityProfile=%d DeviceTier=%d VisibleBudget=%d ResidentBudgetBytes=%lld MaxProjectedRadius=%.2f MinAlpha=%.5f MinContribution=%.3f MinPixelRadius=%.3f SplatScale=%.3f MaxOverdrawProxy=%.1f SortPolicy=%d SortMinIntervalMs=%.1f SortAngleDeg=%.2f SortDistance=%.2f SortActorTransform=%.2f"),
+			Policy.QualityProfile,
+			Policy.DeviceTier,
+			Policy.VisibleSplats,
+			Policy.ResidentBytes,
+			Policy.MaxProjectedRadius,
+			Policy.MinAlpha,
+			Policy.MinContribution,
+			Policy.MinPixelRadius,
+			Policy.SplatScale,
+			Policy.MaxOverdrawProxy,
+			Policy.SortPolicy,
+			Policy.SortMinIntervalMs,
+			Policy.SortViewAngleThresholdDeg,
+			Policy.SortViewDistanceThreshold,
+			Policy.SortActorTransformThreshold);
+	}
 }
 
 IMPLEMENT_MODULE(FMobileGaussianSplattingRuntimeModule, MobileGaussianSplattingRuntime)
@@ -134,10 +357,142 @@ void FMobileGaussianSplattingRuntimeModule::StartupModule()
 	Breadcrumbs.SetNum(64);
 	RegisterShaderDirectory();
 	RegisterRenderDelegate();
+	LoadRuntimeOverridesFromFile();
 	LogStartupFacts();
 	AddBreadcrumb(TEXT("MGS-BOOT-010"), TEXT("Startup"), TEXT("Plugin module startup complete"));
 	EmitAndroidLog(TEXT("MGS-BOOT-010"), TEXT("Plugin module startup complete"));
 	WriteSessionJournal(TEXT("MGS-BOOT-010"), TEXT("Plugin module startup complete"));
+}
+
+void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
+{
+	TArray<FString> CandidatePaths;
+	CandidatePaths.Add(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("MobileGS"), TEXT("mobilegs_runtime_overrides.txt")));
+#if PLATFORM_ANDROID
+	CandidatePaths.Add(FPaths::Combine(FPaths::ProjectPersistentDownloadDir(), TEXT("MobileGS"), TEXT("mobilegs_runtime_overrides.txt")));
+#endif
+
+	FString OverrideText;
+	FString LoadedPath;
+	for (const FString& CandidatePath : CandidatePaths)
+	{
+		if (FFileHelper::LoadFileToString(OverrideText, *CandidatePath))
+		{
+			LoadedPath = CandidatePath;
+			break;
+		}
+	}
+
+	if (LoadedPath.IsEmpty())
+	{
+		return;
+	}
+
+	TArray<FString> Lines;
+	OverrideText.ParseIntoArrayLines(Lines, false);
+	int32 AppliedCount = 0;
+	auto ApplyInt = [&AppliedCount](const FString& Key, const FString& Value, const TCHAR* CVarName, int32& Target, int32 MinValue, int32 MaxValue)
+	{
+		Target = FMath::Clamp(FCString::Atoi(*Value), MinValue, MaxValue);
+		if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(CVarName))
+		{
+			CVar->Set(Target, ECVF_SetByCode);
+		}
+		++AppliedCount;
+		UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-030 Runtime override %s=%d"), *Key, Target);
+	};
+	auto ApplyFloat = [&AppliedCount](const FString& Key, const FString& Value, const TCHAR* CVarName, float& Target, float MinValue, float MaxValue)
+	{
+		Target = FMath::Clamp(FCString::Atof(*Value), MinValue, MaxValue);
+		if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(CVarName))
+		{
+			CVar->Set(Target, ECVF_SetByCode);
+		}
+		++AppliedCount;
+		UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-030 Runtime override %s=%.4f"), *Key, Target);
+	};
+
+	for (FString Line : Lines)
+	{
+		Line.TrimStartAndEndInline();
+		if (Line.IsEmpty() || Line.StartsWith(TEXT("#")) || Line.StartsWith(TEXT(";")))
+		{
+			continue;
+		}
+
+		FString Key;
+		FString Value;
+		if (!Line.Split(TEXT("="), &Key, &Value))
+		{
+			Line.Split(TEXT(" "), &Key, &Value);
+		}
+		Key.TrimStartAndEndInline();
+		Value.TrimStartAndEndInline();
+		Key.RemoveFromStart(TEXT("r.MobileGS."));
+		if (Key.IsEmpty() || Value.IsEmpty())
+		{
+			continue;
+		}
+
+		if (Key.Equals(TEXT("QualityProfile"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.QualityProfile"), MobileGS::GQualityProfile, 0, 4);
+		}
+		else if (Key.Equals(TEXT("MaxVisibleSplats"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.MaxVisibleSplats"), MobileGS::GMaxVisibleSplats, 0, 4000000);
+		}
+		else if (Key.Equals(TEXT("MaxResidentBytes"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.MaxResidentBytes"), MobileGS::GMaxResidentBytes, 0, MAX_int32);
+		}
+		else if (Key.Equals(TEXT("MaxProjectedRadius"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.MaxProjectedRadius"), MobileGS::GMaxProjectedRadius, 0.0f, 512.0f);
+		}
+		else if (Key.Equals(TEXT("MinAlpha"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.MinAlpha"), MobileGS::GMinAlpha, -1.0f, 1.0f);
+		}
+		else if (Key.Equals(TEXT("MinContribution"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.MinContribution"), MobileGS::GMinContribution, -1.0f, 1000.0f);
+		}
+		else if (Key.Equals(TEXT("MinPixelRadius"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.MinPixelRadius"), MobileGS::GMinPixelRadius, -1.0f, 128.0f);
+		}
+		else if (Key.Equals(TEXT("SplatScale"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SplatScale"), MobileGS::GSplatScale, 0.0f, 4.0f);
+		}
+		else if (Key.Equals(TEXT("MaxOverdrawProxy"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.MaxOverdrawProxy"), MobileGS::GMaxOverdrawProxy, 0.0f, 1000000000.0f);
+		}
+		else if (Key.Equals(TEXT("SortPolicy"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.SortPolicy"), MobileGS::GSortPolicy, 0, 2);
+		}
+		else if (Key.Equals(TEXT("SortMinIntervalMs"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SortMinIntervalMs"), MobileGS::GSortMinIntervalMs, 0.0f, 60000.0f);
+		}
+		else if (Key.Equals(TEXT("SortViewAngleThresholdDeg"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SortViewAngleThresholdDeg"), MobileGS::GSortViewAngleThresholdDeg, 0.0f, 180.0f);
+		}
+		else if (Key.Equals(TEXT("SortViewDistanceThreshold"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SortViewDistanceThreshold"), MobileGS::GSortViewDistanceThreshold, 0.0f, 1000000.0f);
+		}
+		else if (Key.Equals(TEXT("SortActorTransformThreshold"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SortActorTransformThreshold"), MobileGS::GSortActorTransformThreshold, 0.0f, 1000000.0f);
+		}
+	}
+
+	RecordEvent(TEXT("MGS-CFG-030"), TEXT("Config"), FString::Printf(TEXT("Runtime overrides loaded Path=%s Applied=%d"), *LoadedPath, AppliedCount));
 }
 
 void FMobileGaussianSplattingRuntimeModule::ShutdownModule()
@@ -208,6 +563,7 @@ void FMobileGaussianSplattingRuntimeModule::LogStartupFacts()
 		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize);
+	UE_LOG(LogMobileGSObs, Log, TEXT("MGS-POL-100 %s"), *MobileGS::BuildEffectivePolicyString());
 	EmitAndroidLog(TEXT("MGS-CFG-010"), *FString::Printf(TEXT("Enable=%d DeviceTier=%d DiagnosticsLevel=%d MaxVisibleSplats=%d MaxResidentBytes=%d SortMode=%d RenderBackend=%d GpuDebugMode=%d ScreenErrorScale=%.1f DepthBucketSize=%d"),
 		MobileGS::GEnable,
 		MobileGS::GDeviceTier,
@@ -219,6 +575,7 @@ void FMobileGaussianSplattingRuntimeModule::LogStartupFacts()
 		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize));
+	EmitAndroidLog(TEXT("MGS-POL-100"), *MobileGS::BuildEffectivePolicyString());
 }
 
 void FMobileGaussianSplattingRuntimeModule::AddBreadcrumb(const TCHAR* EventId, const TCHAR* Phase, const FString& Message)
@@ -266,6 +623,8 @@ FString FMobileGaussianSplattingRuntimeModule::BuildDiagnosticsSummary() const
 		MobileGS::GGpuDebugMode,
 		MobileGS::GScreenErrorScale,
 		MobileGS::GDepthBucketSize);
+	Result += BuildPolicySummary();
+	Result += LINE_TERMINATOR;
 
 	FScopeLock Lock(&BreadcrumbsCriticalSection);
 	Result += TEXT("Recent breadcrumbs:\n");
@@ -284,6 +643,11 @@ FString FMobileGaussianSplattingRuntimeModule::BuildDiagnosticsSummary() const
 	}
 
 	return Result;
+}
+
+FString FMobileGaussianSplattingRuntimeModule::BuildPolicySummary() const
+{
+	return FString::Printf(TEXT("MobileGS Policy %s"), *MobileGS::BuildEffectivePolicyString());
 }
 
 void FMobileGaussianSplattingRuntimeModule::WriteSessionJournal(const FString& EventId, const FString& Message) const
@@ -355,20 +719,7 @@ const FString& MobileGS_GetTestAssetPath()
 
 int32 MobileGS_GetMaxVisibleSplats()
 {
-	if (MobileGS::GMaxVisibleSplats > 0)
-	{
-		return MobileGS::GMaxVisibleSplats;
-	}
-
-	switch (FMath::Clamp(MobileGS::GDeviceTier, 0, 2))
-	{
-	case 0:
-		return 300000;
-	case 1:
-		return 1000000;
-	default:
-		return 2000000;
-	}
+	return FMath::Max(1, MobileGS::GetEffectivePolicy().VisibleSplats);
 }
 
 int32 MobileGS_GetDeviceTier()
@@ -378,35 +729,72 @@ int32 MobileGS_GetDeviceTier()
 
 int64 MobileGS_GetMaxResidentBytes()
 {
-	if (MobileGS::GMaxResidentBytes > 0)
-	{
-		return MobileGS::GMaxResidentBytes;
-	}
-
-	switch (MobileGS_GetDeviceTier())
-	{
-	case 0:
-		return 16ll * 1024ll * 1024ll;
-	case 1:
-		return 64ll * 1024ll * 1024ll;
-	default:
-		return 64ll * 1024ll * 1024ll;
-	}
+	return FMath::Max<int64>(1024, MobileGS::GetEffectivePolicy().ResidentBytes);
 }
 
 float MobileGS_GetMaxProjectedRadius()
 {
-	return FMath::Max(1.0f, MobileGS::GMaxProjectedRadius);
+	return FMath::Max(1.0f, MobileGS::GetEffectivePolicy().MaxProjectedRadius);
 }
 
 float MobileGS_GetMinAlpha()
 {
-	return FMath::Clamp(MobileGS::GMinAlpha, 0.0f, 1.0f);
+	return FMath::Clamp(MobileGS::GetEffectivePolicy().MinAlpha, 0.0f, 1.0f);
+}
+
+float MobileGS_GetMinContribution()
+{
+	return FMath::Max(0.0f, MobileGS::GetEffectivePolicy().MinContribution);
+}
+
+float MobileGS_GetMinPixelRadius()
+{
+	return FMath::Max(0.0f, MobileGS::GetEffectivePolicy().MinPixelRadius);
+}
+
+float MobileGS_GetSplatScale()
+{
+	return FMath::Clamp(MobileGS::GetEffectivePolicy().SplatScale, 0.01f, 4.0f);
+}
+
+float MobileGS_GetMaxOverdrawProxy()
+{
+	return FMath::Max(0.0f, MobileGS::GetEffectivePolicy().MaxOverdrawProxy);
 }
 
 int32 MobileGS_GetSortMode()
 {
 	return MobileGS::GSortMode;
+}
+
+int32 MobileGS_GetQualityProfile()
+{
+	return FMath::Clamp(MobileGS::GQualityProfile, 0, 4);
+}
+
+int32 MobileGS_GetSortPolicy()
+{
+	return FMath::Clamp(MobileGS::GetEffectivePolicy().SortPolicy, 0, 2);
+}
+
+float MobileGS_GetSortMinIntervalMs()
+{
+	return MobileGS::GetEffectivePolicy().SortMinIntervalMs;
+}
+
+float MobileGS_GetSortViewAngleThresholdDeg()
+{
+	return MobileGS::GetEffectivePolicy().SortViewAngleThresholdDeg;
+}
+
+float MobileGS_GetSortViewDistanceThreshold()
+{
+	return MobileGS::GetEffectivePolicy().SortViewDistanceThreshold;
+}
+
+float MobileGS_GetSortActorTransformThreshold()
+{
+	return MobileGS::GetEffectivePolicy().SortActorTransformThreshold;
 }
 
 int32 MobileGS_GetTransformPath()
@@ -441,5 +829,15 @@ void MobileGS_SetEnabled(bool bEnabled)
 	if (CVar != nullptr)
 	{
 		CVar->Set(MobileGS::GEnable, ECVF_SetByCode);
+	}
+}
+
+void MobileGS_SetQualityProfile(int32 QualityProfile)
+{
+	MobileGS::GQualityProfile = FMath::Clamp(QualityProfile, 0, 4);
+	IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.MobileGS.QualityProfile"));
+	if (CVar != nullptr)
+	{
+		CVar->Set(MobileGS::GQualityProfile, ECVF_SetByCode);
 	}
 }

@@ -17,6 +17,9 @@ float3 AssetCenter;
 float PackedRadiusScale;
 float MaxProjectedRadius;
 float MinAlpha;
+float MinContribution;
+float MinPixelRadius;
+float SplatScale;
 float2 ViewportSize;
 uint PackedSplatStrideWords;
 uint SourceSplatCount;
@@ -214,7 +217,7 @@ bool BuildEllipseAxes(float2 VX, float2 VY, float2 VZ, float Opacity, out float2
 	float C0 = VX.y * VX.y + VY.y * VY.y + VZ.y * VZ.y;
 	float DetOrig = A0 * C0 - B0 * B0;
 	float Contribution = Opacity * 6.2831853 * sqrt(max(DetOrig, 0.0));
-	if (Contribution < 2.0)
+	if (Contribution < MinContribution)
 	{
 		return false;
 	}
@@ -231,9 +234,9 @@ bool BuildEllipseAxes(float2 VX, float2 VY, float2 VZ, float Opacity, out float2
 	float Lambda1 = max(Mid - Radius, 0.1);
 
 	float SmallerViewport = min(1024.0, min(ViewportSize.x, ViewportSize.y));
-	float L0 = 2.0 * min(sqrt(2.0 * Lambda0), min(SmallerViewport, MaxProjectedRadius));
-	float L1 = 2.0 * min(sqrt(2.0 * Lambda1), min(SmallerViewport, MaxProjectedRadius));
-	if (max(L0, L1) < 0.25)
+	float L0 = 2.0 * min(sqrt(2.0 * Lambda0) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
+	float L1 = 2.0 * min(sqrt(2.0 * Lambda1) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
+	if (max(L0, L1) < MinPixelRadius)
 	{
 		return false;
 	}

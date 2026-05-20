@@ -5,7 +5,8 @@ param(
 	[int]$SampleIntervalSeconds = 5,
 	[switch]$LaunchApp,
 	[switch]$CaptureScreenshots,
-	[int]$ScreenshotIntervalSeconds = 30
+	[int]$ScreenshotIntervalSeconds = 30,
+	[string]$RuntimeOverrides = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,6 +42,15 @@ $eventsLog = Join-Path $runDir "events.txt"
 & adb devices | Out-File (Join-Path $runDir "adb_devices.txt")
 & adb shell getprop | Out-File (Join-Path $runDir "device_props.txt")
 
+$mobileGSRoot = "/sdcard/Android/data/$PackageName/files/MobileGS"
+if (-not [string]::IsNullOrWhiteSpace($RuntimeOverrides)) {
+	"Applying runtime overrides:`n$RuntimeOverrides" | Out-File -Append $eventsLog
+	& adb shell "mkdir -p $mobileGSRoot" | Out-File -Append $eventsLog
+	$tempOverride = Join-Path $runDir "mobilegs_runtime_overrides.txt"
+	$RuntimeOverrides -replace ';', "`n" | Out-File -Encoding ascii $tempOverride
+	& adb push $tempOverride "$mobileGSRoot/mobilegs_runtime_overrides.txt" | Out-File -Append $eventsLog
+}
+
 if ($LaunchApp) {
 	"Launching $PackageName" | Out-File -Append $eventsLog
 	& adb shell monkey -p $PackageName 1 | Out-File -Append $eventsLog
@@ -50,7 +60,6 @@ if ($LaunchApp) {
 & adb shell dumpsys thermalservice | Out-File (Join-Path $runDir "thermal_initial.txt")
 & adb shell dumpsys battery | Out-File (Join-Path $runDir "battery_initial.txt")
 
-$mobileGSRoot = "/sdcard/Android/data/$PackageName/files/MobileGS"
 $start = Get-Date
 $nextScreenshotAt = 0
 $lastProcessTicks = $null

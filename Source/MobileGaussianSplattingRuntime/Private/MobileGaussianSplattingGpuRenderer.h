@@ -20,6 +20,9 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	float PackedRadiusScale = 1.0f;
 	float MaxProjectedRadius = 64.0f;
 	float MinAlpha = 1.0f / 255.0f;
+	float MinContribution = 2.0f;
+	float MinPixelRadius = 0.5f;
+	float SplatScale = 1.0f;
 	int32 PackedSplatStrideWords = 6;
 	int32 SourceSplatCount = 0;
 	int32 VisibleSplatCount = 0;
@@ -39,6 +42,12 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	mutable FVector LastSortViewOrigin = FVector::ZeroVector;
 	mutable FVector LastSortViewDirection = FVector::ZeroVector;
 	mutable FMatrix44f LastSortLocalToWorld = FMatrix44f::Identity;
+	mutable double LastSortSeconds = -1.0;
+	mutable uint64 SortRebuildCount = 0;
+	mutable uint64 SortSkipCount = 0;
+	mutable double LastSortMs = 0.0;
+	mutable int64 LastVisibleIndexUploadBytes = 0;
+	mutable FString LastSortReason = TEXT("Never");
 	mutable bool bVisibleIndexBufferSorted = false;
 	mutable FBufferRHIRef SplatChunkIndexBuffer;
 	mutable FShaderResourceViewRHIRef SplatChunkIndexBufferSRV;

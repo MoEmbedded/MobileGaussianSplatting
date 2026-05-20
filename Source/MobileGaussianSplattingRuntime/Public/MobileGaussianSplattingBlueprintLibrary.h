@@ -19,6 +19,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Mobile GS")
 	static bool IsMobileGaussianSplattingEnabled();
 
+	UFUNCTION(BlueprintCallable, Category = "Mobile GS|Optimization")
+	static void SetMobileGaussianSplattingQualityProfile(int32 QualityProfile);
+
+	UFUNCTION(BlueprintPure, Category = "Mobile GS|Optimization")
+	static int32 GetMobileGaussianSplattingQualityProfile();
+
 	UFUNCTION(BlueprintPure, Category = "Mobile GS")
 	static FString GetMobileGaussianSplattingDiagnosticsSummary();
 };

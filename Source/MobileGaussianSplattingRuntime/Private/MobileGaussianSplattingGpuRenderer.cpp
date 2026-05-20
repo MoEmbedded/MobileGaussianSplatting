@@ -13,6 +13,11 @@
 #include "ShaderParameterStruct.h"
 
 int32 MobileGS_GetGpuDebugMode();
+int32 MobileGS_GetSortPolicy();
+float MobileGS_GetSortMinIntervalMs();
+float MobileGS_GetSortViewAngleThresholdDeg();
+float MobileGS_GetSortViewDistanceThreshold();
+float MobileGS_GetSortActorTransformThreshold();
 
 namespace
 {
@@ -42,6 +47,9 @@ namespace
 			SHADER_PARAMETER(float, PackedRadiusScale)
 			SHADER_PARAMETER(float, MaxProjectedRadius)
 			SHADER_PARAMETER(float, MinAlpha)
+			SHADER_PARAMETER(float, MinContribution)
+			SHADER_PARAMETER(float, MinPixelRadius)
+			SHADER_PARAMETER(float, SplatScale)
 			SHADER_PARAMETER(FVector2f, ViewportSize)
 			SHADER_PARAMETER(uint32, PackedSplatStrideWords)
 			SHADER_PARAMETER(uint32, SourceSplatCount)
@@ -167,6 +175,9 @@ namespace
 		VSParameters.PackedRadiusScale = FMath::Max(0.001f, ProxyData.PackedRadiusScale);
 		VSParameters.MaxProjectedRadius = FMath::Max(1.0f, ProxyData.MaxProjectedRadius);
 		VSParameters.MinAlpha = FMath::Clamp(ProxyData.MinAlpha, 0.0f, 1.0f);
+		VSParameters.MinContribution = FMath::Max(0.0f, ProxyData.MinContribution);
+		VSParameters.MinPixelRadius = FMath::Max(0.0f, ProxyData.MinPixelRadius);
+		VSParameters.SplatScale = FMath::Clamp(ProxyData.SplatScale, 0.01f, 4.0f);
 		VSParameters.ViewportSize = FVector2f(
 			FMath::Max(1, ViewRect.Width()),
 			FMath::Max(1, ViewRect.Height()));
@@ -262,20 +273,60 @@ void FMobileGSGpuProxyData::UpdateVisibleIndexBufferRHI(FRHICommandListBase& RHI
 	const FVector ViewOrigin = SceneView.ViewMatrices.GetViewOrigin();
 	const FVector ViewDirection = SceneView.GetViewDirection().GetSafeNormal();
 	const FMatrix CurrentLocalToWorld(LocalToWorld);
-	const bool bViewChanged =
-		!bVisibleIndexBufferSorted
-		|| !VisibleIndexBufferSRV.IsValid()
-		|| !ViewOrigin.Equals(LastSortViewOrigin, 0.5)
-		|| !ViewDirection.Equals(LastSortViewDirection, 0.001)
-		|| !FMatrix(LastSortLocalToWorld).Equals(CurrentLocalToWorld, 0.001);
+	const int32 SortPolicy = MobileGS_GetSortPolicy();
+	const double NowSeconds = FPlatformTime::Seconds();
+	const double SecondsSinceLastSort = LastSortSeconds < 0.0 ? TNumericLimits<double>::Max() : NowSeconds - LastSortSeconds;
+	const float MinIntervalSeconds = MobileGS_GetSortMinIntervalMs() * 0.001f;
+	const double ViewDistanceDelta = FVector::Dist(ViewOrigin, LastSortViewOrigin);
+	const double DirectionDot = FMath::Clamp(FVector::DotProduct(ViewDirection, LastSortViewDirection), -1.0, 1.0);
+	const double ViewAngleDeltaDeg = LastSortViewDirection.IsNearlyZero()
+		? 180.0
+		: FMath::RadiansToDegrees(FMath::Acos(DirectionDot));
+	const double ActorDistanceDelta = FVector::Dist(
+		CurrentLocalToWorld.GetOrigin(),
+		FMatrix(LastSortLocalToWorld).GetOrigin());
+	const bool bNoBuffer = !bVisibleIndexBufferSorted || !VisibleIndexBufferSRV.IsValid();
+	const bool bIntervalReady = SecondsSinceLastSort >= static_cast<double>(MinIntervalSeconds);
+	const bool bViewThresholdExceeded =
+		ViewDistanceDelta >= static_cast<double>(MobileGS_GetSortViewDistanceThreshold())
+		|| ViewAngleDeltaDeg >= static_cast<double>(MobileGS_GetSortViewAngleThresholdDeg())
+		|| ActorDistanceDelta >= static_cast<double>(MobileGS_GetSortActorTransformThreshold());
 
-	if (!bViewChanged)
+	bool bShouldRebuild = bNoBuffer;
+	FString SortReason = bNoBuffer ? TEXT("Initial") : TEXT("Skip");
+	if (!bShouldRebuild)
 	{
+		if (SortPolicy <= 0)
+		{
+			bShouldRebuild = false;
+			SortReason = TEXT("ChunkOrder");
+		}
+		else if (SortPolicy >= 2)
+		{
+			bShouldRebuild = true;
+			SortReason = TEXT("EveryFrame");
+		}
+		else if (bIntervalReady && bViewThresholdExceeded)
+		{
+			bShouldRebuild = true;
+			SortReason = TEXT("ViewThreshold");
+		}
+		else
+		{
+			SortReason = bIntervalReady ? TEXT("BelowViewThreshold") : TEXT("MinInterval");
+		}
+	}
+
+	if (!bShouldRebuild)
+	{
+		++SortSkipCount;
+		LastSortReason = SortReason;
 		return;
 	}
 
+	const double SortStartSeconds = FPlatformTime::Seconds();
 	TArray<uint32> SortedVisibleSplatIndices = VisibleSplatIndices;
-	if (SplatLocalCenters.Num() >= SourceSplatCount && SortedVisibleSplatIndices.Num() > 1)
+	if (SortPolicy > 0 && SplatLocalCenters.Num() >= SourceSplatCount && SortedVisibleSplatIndices.Num() > 1)
 	{
 		const FVector SortViewOrigin = ViewOrigin;
 		const FMatrix SortLocalToWorld = CurrentLocalToWorld;
@@ -301,17 +352,30 @@ void FMobileGSGpuProxyData::UpdateVisibleIndexBufferRHI(FRHICommandListBase& RHI
 	LastSortViewOrigin = ViewOrigin;
 	LastSortViewDirection = ViewDirection;
 	LastSortLocalToWorld = LocalToWorld;
+	LastSortSeconds = NowSeconds;
+	LastSortMs = (FPlatformTime::Seconds() - SortStartSeconds) * 1000.0;
+	LastVisibleIndexUploadBytes = static_cast<int64>(SortedVisibleSplatIndices.Num()) * sizeof(uint32);
+	LastSortReason = SortReason;
+	++SortRebuildCount;
 	bVisibleIndexBufferSorted = true;
+
+	UE_LOG(LogMobileGSObs, Log, TEXT("MGS-SORT-100 Policy=%d Reason=%s Rebuilds=%llu Skips=%llu VisibleSplats=%d IndexUploadBytes=%lld SortMs=%.3f ViewAngleDeltaDeg=%.3f ViewDistanceDelta=%.2f ActorDistanceDelta=%.2f"),
+		SortPolicy,
+		*LastSortReason,
+		SortRebuildCount,
+		SortSkipCount,
+		SortedVisibleSplatIndices.Num(),
+		LastVisibleIndexUploadBytes,
+		LastSortMs,
+		ViewAngleDeltaDeg,
+		ViewDistanceDelta,
+		ActorDistanceDelta);
 }
 
 void FMobileGSGpuProxyData::UpdateLocalToWorld_RenderThread(const FMatrix& InLocalToWorld)
 {
 	const FMatrix44f NewLocalToWorld(InLocalToWorld);
-	if (!FMatrix(LocalToWorld).Equals(InLocalToWorld, 0.001))
-	{
-		LocalToWorld = NewLocalToWorld;
-		bVisibleIndexBufferSorted = false;
-	}
+	LocalToWorld = NewLocalToWorld;
 }
 
 void FMobileGSGpuProxyData::ReleaseRHI()

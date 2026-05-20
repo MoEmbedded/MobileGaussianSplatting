@@ -4,6 +4,8 @@
 
 bool MobileGS_IsEnabled();
 void MobileGS_SetEnabled(bool bEnabled);
+void MobileGS_SetQualityProfile(int32 QualityProfile);
+int32 MobileGS_GetQualityProfile();
 
 bool UMobileGaussianSplattingBlueprintLibrary::IsMobileGaussianSplattingAvailable()
 {
@@ -23,6 +25,21 @@ void UMobileGaussianSplattingBlueprintLibrary::SetMobileGaussianSplattingEnabled
 bool UMobileGaussianSplattingBlueprintLibrary::IsMobileGaussianSplattingEnabled()
 {
 	return MobileGS_IsEnabled();
+}
+
+void UMobileGaussianSplattingBlueprintLibrary::SetMobileGaussianSplattingQualityProfile(int32 QualityProfile)
+{
+	MobileGS_SetQualityProfile(QualityProfile);
+
+	if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
+	{
+		Module->RecordEvent(TEXT("MGS-POL-110"), TEXT("Policy"), FString::Printf(TEXT("Quality profile changed QualityProfile=%d"), MobileGS_GetQualityProfile()));
+	}
+}
+
+int32 UMobileGaussianSplattingBlueprintLibrary::GetMobileGaussianSplattingQualityProfile()
+{
+	return MobileGS_GetQualityProfile();
 }
 
 FString UMobileGaussianSplattingBlueprintLibrary::GetMobileGaussianSplattingDiagnosticsSummary()

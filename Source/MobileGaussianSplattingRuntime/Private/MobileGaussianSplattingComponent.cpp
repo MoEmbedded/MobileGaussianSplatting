@@ -28,7 +28,13 @@ int32 MobileGS_GetDeviceTier();
 int64 MobileGS_GetMaxResidentBytes();
 float MobileGS_GetMaxProjectedRadius();
 float MobileGS_GetMinAlpha();
+float MobileGS_GetMinContribution();
+float MobileGS_GetMinPixelRadius();
+float MobileGS_GetSplatScale();
+float MobileGS_GetMaxOverdrawProxy();
 int32 MobileGS_GetSortMode();
+int32 MobileGS_GetQualityProfile();
+int32 MobileGS_GetSortPolicy();
 int32 MobileGS_GetTransformPath();
 int32 MobileGS_GetRenderBackend();
 float MobileGS_GetScreenErrorScale();
@@ -575,6 +581,7 @@ namespace
 		int32 AlphaRejected = 0;
 		int32 NeedleRejected = 0;
 		int32 BorderlineNeedles = 0;
+		int32 OverdrawRejected = 0;
 		int32 BudgetRejectedSplats = 0;
 		int32 CandidateChunks = 0;
 		int32 CandidatePages = 0;
@@ -680,6 +687,7 @@ namespace
 
 		const int32 VisibleBudget = FMath::Max(1, FMath::Min(DrawLimit, MobileGS_GetMaxVisibleSplats()));
 		const int64 ResidentBudget = FMath::Max<int64>(1024, MobileGS_GetMaxResidentBytes());
+		const float OverdrawBudget = MobileGS_GetMaxOverdrawProxy();
 		const int32 RuntimeSplatCount = Asset.HasCompactPayload()
 			? static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32))
 			: Asset.Splats.Num();
@@ -816,11 +824,18 @@ namespace
 					++Result.BorderlineNeedles;
 				}
 
-				Result.VisibleSplatIndices.Add(SplatIndex);
 				const float SplatRadius = Asset.HasCompactPayload()
 					? GetCompactSplatRadius(Asset, SplatIndex)
 					: Asset.Splats[SplatIndex].Radius;
-				Result.OverdrawProxy += FMath::Square(FMath::Clamp(SplatRadius, 1.0f, MobileGS_GetMaxProjectedRadius()));
+				const float SplatOverdraw = FMath::Square(FMath::Clamp(SplatRadius, 1.0f, MobileGS_GetMaxProjectedRadius()));
+				if (OverdrawBudget > 0.0f && Result.VisibleSplatIndices.Num() > 0 && Result.OverdrawProxy + SplatOverdraw > OverdrawBudget)
+				{
+					++Result.OverdrawRejected;
+					++Result.BudgetRejectedSplats;
+					continue;
+				}
+				Result.OverdrawProxy += SplatOverdraw;
+				Result.VisibleSplatIndices.Add(SplatIndex);
 			}
 		}
 
@@ -885,6 +900,9 @@ namespace
 		Data->PackedRadiusScale = FMath::Max(0.001f, Asset.PackedRadiusScale);
 		Data->MaxProjectedRadius = MobileGS_GetMaxProjectedRadius();
 		Data->MinAlpha = MobileGS_GetMinAlpha();
+		Data->MinContribution = MobileGS_GetMinContribution();
+		Data->MinPixelRadius = MobileGS_GetMinPixelRadius();
+		Data->SplatScale = MobileGS_GetSplatScale();
 		Data->PackedSplatStrideWords = FMath::Max(1, Asset.PackedSplatStrideBytes / static_cast<int32>(sizeof(uint32)));
 		Data->SourceSplatCount = static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32));
 		Data->VisibleSplatCount = Selection.VisibleSplatIndices.Num();
@@ -968,6 +986,9 @@ namespace
 			TEXT("VisibleSplats=%d\n")
 			TEXT("DrawSplats=%d\n")
 			TEXT("AlphaRejected=%d\n")
+			TEXT("NeedleRejected=%d\n")
+			TEXT("BorderlineNeedles=%d\n")
+			TEXT("OverdrawRejected=%d\n")
 			TEXT("BudgetRejectedSplats=%d\n")
 			TEXT("SelectionMs=%.3f\n")
 			TEXT("TransformMs=%.3f\n")
@@ -988,9 +1009,17 @@ namespace
 			TEXT("HasCompactPayload=%d\n")
 			TEXT("SourceHasRotation=%d\n")
 			TEXT("SourceCoordinatesConvertedToUnreal=%d\n")
+			TEXT("QualityProfile=%d\n")
 			TEXT("DeviceTier=%d\n")
 			TEXT("RenderBackend=%d\n")
 			TEXT("SortMode=%d\n")
+			TEXT("SortPolicy=%d\n")
+			TEXT("MaxProjectedRadius=%.3f\n")
+			TEXT("MinAlpha=%.6f\n")
+			TEXT("MinContribution=%.3f\n")
+			TEXT("MinPixelRadius=%.3f\n")
+			TEXT("SplatScale=%.3f\n")
+			TEXT("MaxOverdrawProxy=%.1f\n")
 			TEXT("TransformPath=%d\n")
 			TEXT("SelectionHighestScore=%.3f\n")
 			TEXT("SelectionLowestScore=%.3f\n"),
@@ -1011,6 +1040,9 @@ namespace
 			Selection.VisibleSplatIndices.Num(),
 			DrawSplats,
 			Selection.AlphaRejected,
+			Selection.NeedleRejected,
+			Selection.BorderlineNeedles,
+			Selection.OverdrawRejected,
 			Selection.BudgetRejectedSplats,
 			Selection.SelectionMs,
 			Selection.TransformMs,
@@ -1031,9 +1063,17 @@ namespace
 			Asset.HasCompactPayload() ? 1 : 0,
 			Asset.bSourceHasRotation ? 1 : 0,
 			Asset.bSourceCoordinatesConvertedToUnreal ? 1 : 0,
+			MobileGS_GetQualityProfile(),
 			MobileGS_GetDeviceTier(),
 			MobileGS_GetRenderBackend(),
 			MobileGS_GetSortMode(),
+			MobileGS_GetSortPolicy(),
+			MobileGS_GetMaxProjectedRadius(),
+			MobileGS_GetMinAlpha(),
+			MobileGS_GetMinContribution(),
+			MobileGS_GetMinPixelRadius(),
+			MobileGS_GetSplatScale(),
+			MobileGS_GetMaxOverdrawProxy(),
 			MobileGS_GetTransformPath(),
 			Selection.HighestSelectedScore,
 			Selection.LowestSelectedScore);
@@ -1216,7 +1256,16 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 	{
 		if (HasValidMobileSplatAsset())
 		{
-			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d AlphaRejected=%d NeedleRejected=%d BorderlineNeedles=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
+			Module->RecordEvent(TEXT("MGS-POL-100"), TEXT("Policy"), Module->BuildPolicySummary());
+			Module->RecordEvent(TEXT("MGS-LEV-100"), TEXT("Levers"), FString::Printf(TEXT("MaxProjectedRadius=%.2f MinAlpha=%.5f MinContribution=%.3f MinPixelRadius=%.3f SplatScale=%.3f MaxOverdrawProxy=%.1f SortPolicy=%d"),
+				MobileGS_GetMaxProjectedRadius(),
+				MobileGS_GetMinAlpha(),
+				MobileGS_GetMinContribution(),
+				MobileGS_GetMinPixelRadius(),
+				MobileGS_GetSplatScale(),
+				MobileGS_GetMaxOverdrawProxy(),
+				MobileGS_GetSortPolicy()));
+			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d AlphaRejected=%d NeedleRejected=%d BorderlineNeedles=%d OverdrawRejected=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
 				Selection.SelectedChunks,
 				Selection.SelectedPages,
 				Selection.CandidateChunks,
@@ -1230,18 +1279,22 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				Selection.AlphaRejected,
 				Selection.NeedleRejected,
 				Selection.BorderlineNeedles,
+				Selection.OverdrawRejected,
 				Selection.SelectionMs,
 				MobileGS_GetSortMode(),
 				MobileGS_GetDeviceTier()));
-			Module->RecordEvent(TEXT("MGS-FLT-100"), TEXT("Filter"), FString::Printf(TEXT("NeedlePolicy=EffectiveRankCull NeedleRankCull=1.040 BorderlineRank=1.080 NeedleRejected=%d BorderlineNeedles=%d AlphaRejected=%d VisibleSplats=%d"),
+			Module->RecordEvent(TEXT("MGS-FLT-100"), TEXT("Filter"), FString::Printf(TEXT("NeedlePolicy=EffectiveRankCull NeedleRankCull=1.040 BorderlineRank=1.080 NeedleRejected=%d BorderlineNeedles=%d AlphaRejected=%d OverdrawRejected=%d VisibleSplats=%d"),
 				Selection.NeedleRejected,
 				Selection.BorderlineNeedles,
 				Selection.AlphaRejected,
+				Selection.OverdrawRejected,
 				Selection.VisibleSplatIndices.Num()));
-			Module->RecordEvent(TEXT("MGS-LOD-100"), TEXT("Selection"), FString::Printf(TEXT("BudgetPolicy=ChunkLOD ResidentBudgetBytes=%lld ResidentPageBytes=%lld VisibleBudget=%d BudgetRejectedSplats=%d AlphaRejected=%d HighestScore=%.3f LowestScore=%.3f"),
+			Module->RecordEvent(TEXT("MGS-LOD-100"), TEXT("Selection"), FString::Printf(TEXT("BudgetPolicy=ChunkLOD ResidentBudgetBytes=%lld ResidentPageBytes=%lld VisibleBudget=%d MaxOverdrawProxy=%.1f OverdrawProxy=%.1f BudgetRejectedSplats=%d AlphaRejected=%d HighestScore=%.3f LowestScore=%.3f"),
 				Selection.ResidentBudgetBytes,
 				Selection.ResidentPageBytes,
 				GetEffectivePreviewSplatDrawLimit(PreviewSplatDrawLimit),
+				MobileGS_GetMaxOverdrawProxy(),
+				Selection.OverdrawProxy,
 				Selection.BudgetRejectedSplats,
 				Selection.AlphaRejected,
 				Selection.HighestSelectedScore,

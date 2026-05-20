@@ -21,11 +21,13 @@ public:
 	void RecordEvent(const TCHAR* EventId, const TCHAR* Phase, const FString& Message);
 	void RecordRunSummary(const FString& Summary);
 	FString BuildDiagnosticsSummary() const;
+	FString BuildPolicySummary() const;
 
 private:
 	void RegisterShaderDirectory();
 	void RegisterRenderDelegate();
 	void UnregisterRenderDelegate();
+	void LoadRuntimeOverridesFromFile();
 	void LogStartupFacts();
 	void WriteSessionJournal(const FString& EventId, const FString& Message) const;
 	void WriteRunSummary(const FString& Summary) const;
