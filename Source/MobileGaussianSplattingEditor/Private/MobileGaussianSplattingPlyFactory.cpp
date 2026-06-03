@@ -21,11 +21,14 @@
 namespace MobileGSImport
 {
 	static constexpr float SH0 = 0.28209479177387814f;
-	static constexpr int32 MobileAssetVersion = 5;
+	static constexpr int32 MobileAssetVersion = 9;
 	static constexpr int32 QuantizationBits = 16;
 	static constexpr int32 PackedSplatStrideBytes = 24;
+	static constexpr float MinMobileSplatRadiusCm = 0.01f;
+	static constexpr float MaxMobileSplatRadiusCm = 64.0f;
+	static constexpr float SogScaleCodebookMultiplier = 1.0f;
 	static constexpr int32 SplatsPerPage = 65536;
-	static constexpr int32 SplatsPerChunk = 512;
+	static constexpr int32 SplatsPerChunk = 128;
 	static constexpr int32 CompressedPlySourceChunkSize = 256;
 	static constexpr uint32 SpzMagic = 0x5053474e; // NGSP
 
@@ -50,6 +53,27 @@ namespace MobileGSImport
 		TArray<FString> Warnings;
 		TArray<FDecodedSplat> Splats;
 	};
+
+	static uint32 ExpandMorton10(uint32 Value)
+	{
+		Value &= 0x000003ffu;
+		Value = (Value | (Value << 16)) & 0x030000ffu;
+		Value = (Value | (Value << 8)) & 0x0300f00fu;
+		Value = (Value | (Value << 4)) & 0x030c30c3u;
+		Value = (Value | (Value << 2)) & 0x09249249u;
+		return Value;
+	}
+
+	static uint32 BuildMortonCode(const FVector3f& Position, const FBox& Bounds)
+	{
+		const FVector Min = Bounds.Min;
+		const FVector Extent = Bounds.GetSize().ComponentMax(FVector(0.001));
+		const FVector Normalized = (FVector(Position) - Min) / Extent;
+		const uint32 X = static_cast<uint32>(FMath::Clamp(FMath::FloorToInt(Normalized.X * 1023.0), 0, 1023));
+		const uint32 Y = static_cast<uint32>(FMath::Clamp(FMath::FloorToInt(Normalized.Y * 1023.0), 0, 1023));
+		const uint32 Z = static_cast<uint32>(FMath::Clamp(FMath::FloorToInt(Normalized.Z * 1023.0), 0, 1023));
+		return ExpandMorton10(X) | (ExpandMorton10(Y) << 1) | (ExpandMorton10(Z) << 2);
+	}
 
 	struct FPlyProperty
 	{
@@ -378,9 +402,9 @@ namespace MobileGSImport
 	static FVector3f ClampScaleToMobileRadii(FVector3f Scale, float SourceToUnrealScale)
 	{
 		return FVector3f(
-			FMath::Clamp(Scale.X * SourceToUnrealScale, 0.25f, 64.0f),
-			FMath::Clamp(Scale.Y * SourceToUnrealScale, 0.25f, 64.0f),
-			FMath::Clamp(Scale.Z * SourceToUnrealScale, 0.25f, 64.0f));
+			FMath::Clamp(Scale.X * SourceToUnrealScale, MinMobileSplatRadiusCm, MaxMobileSplatRadiusCm),
+			FMath::Clamp(Scale.Y * SourceToUnrealScale, MinMobileSplatRadiusCm, MaxMobileSplatRadiusCm),
+			FMath::Clamp(Scale.Z * SourceToUnrealScale, MinMobileSplatRadiusCm, MaxMobileSplatRadiusCm));
 	}
 
 	static FColor ToPackedColor(const FLinearColor& Color, float Opacity)
@@ -463,6 +487,25 @@ namespace MobileGSImport
 			Bounds += FVector(Splat.Position);
 		}
 		Asset->AssetBounds = FBoxSphereBounds(Bounds);
+
+		Asset->Splats.Sort([&Bounds](const FGaussianSplatMobilePackedSplat& Left, const FGaussianSplatMobilePackedSplat& Right)
+		{
+			const uint32 LeftCode = BuildMortonCode(Left.Position, Bounds);
+			const uint32 RightCode = BuildMortonCode(Right.Position, Bounds);
+			if (LeftCode != RightCode)
+			{
+				return LeftCode < RightCode;
+			}
+			if (!FMath::IsNearlyEqual(Left.Position.X, Right.Position.X))
+			{
+				return Left.Position.X < Right.Position.X;
+			}
+			if (!FMath::IsNearlyEqual(Left.Position.Y, Right.Position.Y))
+			{
+				return Left.Position.Y < Right.Position.Y;
+			}
+			return Left.Position.Z < Right.Position.Z;
+		});
 
 		for (int32 FirstSplat = 0; FirstSplat < Scene.Splats.Num(); FirstSplat += SplatsPerPage)
 		{
@@ -572,6 +615,9 @@ namespace MobileGSImport
 			TEXT("PackedPayloadBytes=%lld\n")
 			TEXT("RotationPacking=SmallestThree10FallbackSNorm8\n")
 			TEXT("DecodedDebugPayloadBytes=%lld\n")
+			TEXT("MinMobileSplatRadiusCm=%.4f\n")
+			TEXT("MaxMobileSplatRadiusCm=%.2f\n")
+			TEXT("SogScaleCodebookMultiplier=%.3f\n")
 			TEXT("PackedRadiusScale=%.3f\n")
 			TEXT("PackedToDecodedRatio=%.3f\n")
 			TEXT("BoundsOrigin=%s\n")
@@ -599,6 +645,9 @@ namespace MobileGSImport
 			Asset->PackedSplatStrideBytes,
 			Asset->PackedPayloadBytes,
 			Asset->DecodedDebugPayloadBytes,
+			MinMobileSplatRadiusCm,
+			MaxMobileSplatRadiusCm,
+			Scene.SourceFormat.Equals(TEXT("SOG"), ESearchCase::IgnoreCase) ? SogScaleCodebookMultiplier : 1.0f,
 			Asset->PackedRadiusScale,
 			PackedToDecodedRatio,
 			*Asset->AssetBounds.Origin.ToString(),
@@ -1267,9 +1316,9 @@ namespace MobileGSImport
 				DecodeMean(MeansMins[1], MeansMaxs[1], Fy),
 				DecodeMean(MeansMins[2], MeansMaxs[2], Fz));
 			Splat.Scale = FVector3f(
-				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 0]])),
-				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 1]])),
-				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 2]])));
+				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 0]])) * SogScaleCodebookMultiplier,
+				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 1]])) * SogScaleCodebookMultiplier,
+				FMath::Exp(static_cast<float>(ScalesCodebook[Scales.Rgba[I4 + 2]])) * SogScaleCodebookMultiplier);
 			switch (Mode)
 			{
 			case 0: Splat.Rotation = NormalizeQuaternionOrIdentity(D, A, B, C); break;

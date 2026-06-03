@@ -5,6 +5,8 @@
 #include "MobileGaussianSplattingRuntime.h"
 #include "DynamicMeshBuilder.h"
 #include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
@@ -39,6 +41,11 @@ int32 MobileGS_GetTransformPath();
 int32 MobileGS_GetRenderBackend();
 float MobileGS_GetScreenErrorScale();
 int32 MobileGS_GetDepthBucketSize();
+int32 MobileGS_GetCameraChunkMode();
+float MobileGS_GetCameraChunkRadius();
+float MobileGS_GetCameraChunkMoveThreshold();
+float MobileGS_GetCameraChunkTickInterval();
+int32 MobileGS_GetReferenceParityMode();
 
 namespace
 {
@@ -424,10 +431,11 @@ namespace
 	{
 		const int32 Phase7DefaultBudget = 32768;
 		const int32 GpuExpansionDefaultBudget = 1000000;
+		const int32 RuntimeVisibleBudget = MobileGS_GetMaxVisibleSplats();
 		const int32 RequestedLimit = MobileGS_GetRenderBackend() == 1
-			? (ComponentLimit <= 150000 ? GpuExpansionDefaultBudget : ComponentLimit)
+			? FMath::Max(ComponentLimit <= 150000 ? GpuExpansionDefaultBudget : ComponentLimit, RuntimeVisibleBudget)
 			: (ComponentLimit <= 4096 ? Phase7DefaultBudget : ComponentLimit);
-		return FMath::Clamp(RequestedLimit, 1, MobileGS_GetMaxVisibleSplats());
+		return FMath::Clamp(RequestedLimit, 1, RuntimeVisibleBudget);
 	}
 
 	static TArray<FMobileGaussianSplattingSceneProxy::FPreviewSplat> BuildAssetPreviewSplats(const UGaussianSplatMobileAsset& Asset, int32 DrawLimit)
@@ -468,6 +476,61 @@ namespace
 		return Chunk.PageIndex >= 0 && Asset.Pages.IsValidIndex(Chunk.PageIndex)
 			? Asset.Pages[Chunk.PageIndex].FirstSplat + Chunk.FirstSplatInPage
 			: Chunk.FirstSplatInPage;
+	}
+
+	struct FSplatChunkRange
+	{
+		int32 FirstSplat = 0;
+		int32 EndSplat = 0;
+		int32 ChunkIndex = INDEX_NONE;
+	};
+
+	static TArray<FSplatChunkRange> BuildSortedChunkRanges(const UGaussianSplatMobileAsset& Asset, int32 RuntimeSplatCount)
+	{
+		TArray<FSplatChunkRange> Ranges;
+		Ranges.Reserve(Asset.Chunks.Num());
+		for (int32 ChunkIndex = 0; ChunkIndex < Asset.Chunks.Num(); ++ChunkIndex)
+		{
+			const FGaussianSplatMobileChunk& Chunk = Asset.Chunks[ChunkIndex];
+			const int32 FirstSplat = GetChunkGlobalFirstSplat(Asset, Chunk);
+			const int32 EndSplat = FMath::Min(FirstSplat + Chunk.SplatCount, RuntimeSplatCount);
+			if (FirstSplat >= 0 && EndSplat > FirstSplat)
+			{
+				FSplatChunkRange& Range = Ranges.AddDefaulted_GetRef();
+				Range.FirstSplat = FirstSplat;
+				Range.EndSplat = EndSplat;
+				Range.ChunkIndex = ChunkIndex;
+			}
+		}
+		Ranges.Sort([](const FSplatChunkRange& Left, const FSplatChunkRange& Right)
+		{
+			return Left.FirstSplat < Right.FirstSplat;
+		});
+		return Ranges;
+	}
+
+	static int32 FindChunkIndexForSplatIndex(const TArray<FSplatChunkRange>& Ranges, int32 SplatIndex)
+	{
+		int32 Low = 0;
+		int32 High = Ranges.Num() - 1;
+		while (Low <= High)
+		{
+			const int32 Mid = Low + (High - Low) / 2;
+			const FSplatChunkRange& Range = Ranges[Mid];
+			if (SplatIndex < Range.FirstSplat)
+			{
+				High = Mid - 1;
+			}
+			else if (SplatIndex >= Range.EndSplat)
+			{
+				Low = Mid + 1;
+			}
+			else
+			{
+				return Range.ChunkIndex;
+			}
+		}
+		return INDEX_NONE;
 	}
 
 	static const FGaussianSplatMobileChunk* FindChunkForSplatIndex(const UGaussianSplatMobileAsset& Asset, int32 SplatIndex)
@@ -566,6 +629,15 @@ namespace
 		float Score = 0.0f;
 		float EstimatedScreenError = 0.0f;
 		float DistanceFromComponent = 0.0f;
+		float DistanceFromCamera = 0.0f;
+		float ViewDepth = 0.0f;
+	};
+
+	struct FSelectionView
+	{
+		bool bHasCamera = false;
+		FVector CameraLocal = FVector::ZeroVector;
+		FVector CameraForwardLocal = FVector::ForwardVector;
 	};
 
 	struct FSelectionResult
@@ -583,8 +655,11 @@ namespace
 		int32 BorderlineNeedles = 0;
 		int32 OverdrawRejected = 0;
 		int32 BudgetRejectedSplats = 0;
+		int32 CameraRadiusRejectedChunks = 0;
 		int32 CandidateChunks = 0;
 		int32 CandidatePages = 0;
+		int32 CameraChunkMode = 0;
+		float CameraChunkRadius = 0.0f;
 		int64 ResidentBudgetBytes = 0;
 		double SelectionMs = 0.0;
 		double TransformMs = 0.0;
@@ -680,7 +755,52 @@ namespace
 		return FMath::Max(0.01f, Chunk.Importance) * 1000.0f + EstimatedScreenError * 100.0f + DistancePenalty;
 	}
 
-	static FSelectionResult SelectVisibleSplats(const UGaussianSplatMobileAsset& Asset, int32 DrawLimit)
+	static FVector GetRenderedChunkCenter(const UGaussianSplatMobileAsset& Asset, const FGaussianSplatMobileChunk& Chunk, bool bCenterAssetAtComponentOrigin)
+	{
+		FVector Center = FVector(Chunk.Bounds.Origin) - (bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector);
+		if (!Asset.bSourceCoordinatesConvertedToUnreal)
+		{
+			Center = FVector(Center.Z, Center.X, -Center.Y);
+		}
+		return Center;
+	}
+
+	static FVector DecodeCompactSplatCenterLocal(
+		const UGaussianSplatMobileAsset& Asset,
+		const TArray<FSplatChunkRange>& ChunkRanges,
+		int32 SplatIndex,
+		bool bCenterAssetAtComponentOrigin)
+	{
+		const int32 ChunkIndex = FindChunkIndexForSplatIndex(ChunkRanges, SplatIndex);
+		if (!Asset.Chunks.IsValidIndex(ChunkIndex))
+		{
+			return FVector::ZeroVector;
+		}
+
+		const int32 SourceByteOffset = SplatIndex * Asset.PackedSplatStrideBytes;
+		if (!Asset.PackedSplatData.IsValidIndex(SourceByteOffset + 5))
+		{
+			return FVector::ZeroVector;
+		}
+
+		const FGaussianSplatMobileChunk& Chunk = Asset.Chunks[ChunkIndex];
+		const FVector ChunkCenter = FVector(Chunk.Bounds.Origin);
+		const FVector ChunkExtent = FVector(Chunk.Bounds.BoxExtent).ComponentMax(FVector(0.001));
+		const FVector CenterOffset = bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector;
+		const FVector NormalizedPosition(
+			static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 0)) / 65535.0,
+			static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 2)) / 65535.0,
+			static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 4)) / 65535.0);
+
+		FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+		if (!Asset.bSourceCoordinatesConvertedToUnreal)
+		{
+			CenterLocal = FVector(CenterLocal.Z, CenterLocal.X, -CenterLocal.Y);
+		}
+		return CenterLocal;
+	}
+
+	static FSelectionResult SelectVisibleSplats(const UGaussianSplatMobileAsset& Asset, int32 DrawLimit, const FSelectionView& SelectionView, bool bCenterAssetAtComponentOrigin)
 	{
 		const double StartSeconds = FPlatformTime::Seconds();
 		FSelectionResult Result;
@@ -688,6 +808,9 @@ namespace
 		const int32 VisibleBudget = FMath::Max(1, FMath::Min(DrawLimit, MobileGS_GetMaxVisibleSplats()));
 		const int64 ResidentBudget = FMath::Max<int64>(1024, MobileGS_GetMaxResidentBytes());
 		const float OverdrawBudget = MobileGS_GetMaxOverdrawProxy();
+		const bool bReferenceParityMode = MobileGS_GetReferenceParityMode() != 0;
+		const bool bCameraChunkMode = MobileGS_GetCameraChunkMode() != 0 && SelectionView.bHasCamera;
+		const float CameraChunkRadius = MobileGS_GetCameraChunkRadius();
 		const int32 RuntimeSplatCount = Asset.HasCompactPayload()
 			? static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32))
 			: Asset.Splats.Num();
@@ -695,6 +818,8 @@ namespace
 		Result.SourceBytes = Asset.GetEstimatedPackedPayloadBytes();
 		Result.UploadBytes = 0;
 		Result.ResidentBudgetBytes = ResidentBudget;
+		Result.CameraChunkMode = bCameraChunkMode ? 1 : 0;
+		Result.CameraChunkRadius = bCameraChunkMode ? CameraChunkRadius : 0.0f;
 
 		TArray<FSelectionChunk> Candidates;
 		Candidates.Reserve(Asset.Chunks.Num());
@@ -710,7 +835,23 @@ namespace
 				continue;
 			}
 
-			const float DistanceFromComponent = static_cast<float>(FVector::Dist(FVector(Chunk.Bounds.Origin), FVector::ZeroVector));
+			const FVector RenderedChunkCenter = GetRenderedChunkCenter(Asset, Chunk, bCenterAssetAtComponentOrigin);
+			const float DistanceFromComponent = static_cast<float>(RenderedChunkCenter.Length());
+			float DistanceFromCamera = 0.0f;
+			float ViewDepth = 0.0f;
+			if (bCameraChunkMode)
+			{
+				const FVector CameraToChunk = RenderedChunkCenter - SelectionView.CameraLocal;
+				DistanceFromCamera = static_cast<float>(CameraToChunk.Length());
+				ViewDepth = static_cast<float>(FVector::DotProduct(CameraToChunk, SelectionView.CameraForwardLocal));
+				if (DistanceFromCamera > CameraChunkRadius + FMath::Max(0.0f, Chunk.Bounds.SphereRadius))
+				{
+					++Result.CameraRadiusRejectedChunks;
+					Result.BudgetRejectedSplats += Chunk.SplatCount;
+					continue;
+				}
+			}
+
 			const float EstimatedScreenError = EstimateChunkScreenError(Asset, Chunk, DistanceFromComponent);
 			if (EstimatedScreenError <= 0.0001f)
 			{
@@ -724,6 +865,8 @@ namespace
 			Candidate.DepthBucket = FMath::FloorToInt(static_cast<float>(Chunk.Bounds.Origin.Z) / static_cast<float>(MobileGS_GetDepthBucketSize()));
 			Candidate.EstimatedScreenError = EstimatedScreenError;
 			Candidate.DistanceFromComponent = DistanceFromComponent;
+			Candidate.DistanceFromCamera = bCameraChunkMode ? DistanceFromCamera : DistanceFromComponent;
+			Candidate.ViewDepth = ViewDepth;
 			Candidate.Score = BuildChunkSelectionScore(Chunk, EstimatedScreenError, DistanceFromComponent);
 			Candidate.PageBytesIfNew = GetPageEncodedBytes(Asset, Chunk.PageIndex);
 			CandidatePages.Add(Chunk.PageIndex);
@@ -732,8 +875,18 @@ namespace
 		Result.CandidatePages = CandidatePages.Num();
 
 		const int32 SortMode = MobileGS_GetSortMode();
-		Candidates.Sort([SortMode](const FSelectionChunk& Left, const FSelectionChunk& Right)
+		Candidates.Sort([SortMode, bCameraChunkMode](const FSelectionChunk& Left, const FSelectionChunk& Right)
 		{
+			if (bCameraChunkMode && SortMode == 1 && !FMath::IsNearlyEqual(Left.ViewDepth, Right.ViewDepth))
+			{
+				return Left.ViewDepth > Right.ViewDepth;
+			}
+
+			if (bCameraChunkMode && SortMode != 1 && !FMath::IsNearlyEqual(Left.DistanceFromCamera, Right.DistanceFromCamera))
+			{
+				return Left.DistanceFromCamera < Right.DistanceFromCamera;
+			}
+
 			if (SortMode == 1 && Left.DepthBucket != Right.DepthBucket)
 			{
 				return Left.DepthBucket > Right.DepthBucket;
@@ -814,7 +967,7 @@ namespace
 					continue;
 				}
 				bool bBorderlineNeedle = false;
-				if (IsCompactNeedleSplat(Asset, SplatIndex, bBorderlineNeedle))
+				if (!bReferenceParityMode && IsCompactNeedleSplat(Asset, SplatIndex, bBorderlineNeedle))
 				{
 					++Result.NeedleRejected;
 					continue;
@@ -828,7 +981,7 @@ namespace
 					? GetCompactSplatRadius(Asset, SplatIndex)
 					: Asset.Splats[SplatIndex].Radius;
 				const float SplatOverdraw = FMath::Square(FMath::Clamp(SplatRadius, 1.0f, MobileGS_GetMaxProjectedRadius()));
-				if (OverdrawBudget > 0.0f && Result.VisibleSplatIndices.Num() > 0 && Result.OverdrawProxy + SplatOverdraw > OverdrawBudget)
+				if (!bReferenceParityMode && OverdrawBudget > 0.0f && Result.VisibleSplatIndices.Num() > 0 && Result.OverdrawProxy + SplatOverdraw > OverdrawBudget)
 				{
 					++Result.OverdrawRejected;
 					++Result.BudgetRejectedSplats;
@@ -840,6 +993,43 @@ namespace
 		}
 
 		Result.SelectedPages = ResidentPages.Num();
+
+		if (SortMode == 2 && SelectionView.bHasCamera && Result.VisibleSplatIndices.Num() > 1 && Asset.HasCompactPayload())
+		{
+			struct FSplatDepthSortEntry
+			{
+				int32 SplatIndex = INDEX_NONE;
+				float Depth = 0.0f;
+			};
+
+			const TArray<FSplatChunkRange> ChunkRanges = BuildSortedChunkRanges(Asset, RuntimeSplatCount);
+			const FVector CameraLocal = SelectionView.CameraLocal;
+			const FVector CameraForwardLocal = SelectionView.CameraForwardLocal.GetSafeNormal();
+
+			TArray<FSplatDepthSortEntry> SortEntries;
+			SortEntries.Reserve(Result.VisibleSplatIndices.Num());
+			for (const int32 SplatIndex : Result.VisibleSplatIndices)
+			{
+				FSplatDepthSortEntry& Entry = SortEntries.AddDefaulted_GetRef();
+				Entry.SplatIndex = SplatIndex;
+				Entry.Depth = static_cast<float>(FVector::DotProduct(DecodeCompactSplatCenterLocal(Asset, ChunkRanges, SplatIndex, bCenterAssetAtComponentOrigin) - CameraLocal, CameraForwardLocal));
+			}
+
+			SortEntries.Sort([](const FSplatDepthSortEntry& Left, const FSplatDepthSortEntry& Right)
+			{
+				if (!FMath::IsNearlyEqual(Left.Depth, Right.Depth))
+				{
+					return Left.Depth > Right.Depth;
+				}
+				return Left.SplatIndex < Right.SplatIndex;
+			});
+
+			Result.VisibleSplatIndices.Reset(SortEntries.Num());
+			for (const FSplatDepthSortEntry& Entry : SortEntries)
+			{
+				Result.VisibleSplatIndices.Add(Entry.SplatIndex);
+			}
+		}
 
 		Result.SelectionMs = (FPlatformTime::Seconds() - StartSeconds) * 1000.0;
 		return Result;
@@ -903,65 +1093,92 @@ namespace
 		Data->MinContribution = MobileGS_GetMinContribution();
 		Data->MinPixelRadius = MobileGS_GetMinPixelRadius();
 		Data->SplatScale = MobileGS_GetSplatScale();
+		Data->ReferenceParityMode = MobileGS_GetReferenceParityMode();
 		Data->PackedSplatStrideWords = FMath::Max(1, Asset.PackedSplatStrideBytes / static_cast<int32>(sizeof(uint32)));
-		Data->SourceSplatCount = static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32));
-		Data->VisibleSplatCount = Selection.VisibleSplatIndices.Num();
+		Data->SourceSplatCount = 0;
+		Data->VisibleSplatCount = 0;
 		Data->bCenterAsset = bCenterAssetAtComponentOrigin;
 		Data->bApplySourceToUnrealConversion = !Asset.bSourceCoordinatesConvertedToUnreal;
 
-		const int32 WordCount = Asset.PackedSplatData.Num() / static_cast<int32>(sizeof(uint32));
-		Data->PackedSplatWords.SetNumUninitialized(WordCount);
-		FMemory::Memcpy(Data->PackedSplatWords.GetData(), Asset.PackedSplatData.GetData(), WordCount * sizeof(uint32));
+		const int32 RuntimeSplatCount = static_cast<int32>(FMath::Min<int64>(Asset.MobileSplatCount, MAX_int32));
+		const TArray<FSplatChunkRange> ChunkRanges = BuildSortedChunkRanges(Asset, RuntimeSplatCount);
+		TMap<int32, uint32> ChunkIndexRemap;
 
+		Data->PackedSplatWords.Reserve(Selection.VisibleSplatIndices.Num() * Data->PackedSplatStrideWords);
 		Data->VisibleSplatIndices.Reserve(Selection.VisibleSplatIndices.Num());
-		for (const int32 SplatIndex : Selection.VisibleSplatIndices)
-		{
-			Data->VisibleSplatIndices.Add(static_cast<uint32>(FMath::Max(0, SplatIndex)));
-		}
+		Data->SplatChunkIndices.Reserve(Selection.VisibleSplatIndices.Num());
+		Data->SplatLocalCenters.Reserve(Selection.VisibleSplatIndices.Num());
+		Data->Chunks.Reserve(FMath::Min(Asset.Chunks.Num(), Selection.SelectedChunks));
 
-		Data->Chunks.Reserve(Asset.Chunks.Num());
-		Data->SplatChunkIndices.SetNumZeroed(Data->SourceSplatCount);
-		Data->SplatLocalCenters.SetNumZeroed(Data->SourceSplatCount);
-		for (int32 ChunkIndex = 0; ChunkIndex < Asset.Chunks.Num(); ++ChunkIndex)
+		const FVector CenterOffset = bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector;
+		for (const int32 OriginalSplatIndex : Selection.VisibleSplatIndices)
 		{
-			const FGaussianSplatMobileChunk& SourceChunk = Asset.Chunks[ChunkIndex];
-			FMobileGSGpuChunkInfo& ChunkInfo = Data->Chunks.AddDefaulted_GetRef();
-			ChunkInfo.OriginRadius = FVector4f(
-				static_cast<float>(SourceChunk.Bounds.Origin.X),
-				static_cast<float>(SourceChunk.Bounds.Origin.Y),
-				static_cast<float>(SourceChunk.Bounds.Origin.Z),
-				static_cast<float>(SourceChunk.Bounds.SphereRadius));
-			ChunkInfo.ExtentPage = FVector4f(
-				static_cast<float>(SourceChunk.Bounds.BoxExtent.X),
-				static_cast<float>(SourceChunk.Bounds.BoxExtent.Y),
-				static_cast<float>(SourceChunk.Bounds.BoxExtent.Z),
-				static_cast<float>(SourceChunk.PageIndex));
+			const int32 OriginalChunkIndex = FindChunkIndexForSplatIndex(ChunkRanges, OriginalSplatIndex);
+			if (!Asset.Chunks.IsValidIndex(OriginalChunkIndex))
+			{
+				continue;
+			}
 
-			const int32 FirstSplat = GetChunkGlobalFirstSplat(Asset, SourceChunk);
-			const int32 EndSplat = FMath::Min(FirstSplat + SourceChunk.SplatCount, Data->SplatChunkIndices.Num());
+			uint32* RemappedChunkIndex = ChunkIndexRemap.Find(OriginalChunkIndex);
+			if (RemappedChunkIndex == nullptr)
+			{
+				const FGaussianSplatMobileChunk& SourceChunk = Asset.Chunks[OriginalChunkIndex];
+				const uint32 NewChunkIndex = static_cast<uint32>(Data->Chunks.Num());
+				ChunkIndexRemap.Add(OriginalChunkIndex, NewChunkIndex);
+				RemappedChunkIndex = ChunkIndexRemap.Find(OriginalChunkIndex);
+
+				FMobileGSGpuChunkInfo& ChunkInfo = Data->Chunks.AddDefaulted_GetRef();
+				ChunkInfo.OriginRadius = FVector4f(
+					static_cast<float>(SourceChunk.Bounds.Origin.X),
+					static_cast<float>(SourceChunk.Bounds.Origin.Y),
+					static_cast<float>(SourceChunk.Bounds.Origin.Z),
+					static_cast<float>(SourceChunk.Bounds.SphereRadius));
+				ChunkInfo.ExtentPage = FVector4f(
+					static_cast<float>(SourceChunk.Bounds.BoxExtent.X),
+					static_cast<float>(SourceChunk.Bounds.BoxExtent.Y),
+					static_cast<float>(SourceChunk.Bounds.BoxExtent.Z),
+					static_cast<float>(SourceChunk.PageIndex));
+			}
+
+			const int32 SourceByteOffset = OriginalSplatIndex * Asset.PackedSplatStrideBytes;
+			if (!Asset.PackedSplatData.IsValidIndex(SourceByteOffset + Asset.PackedSplatStrideBytes - 1))
+			{
+				continue;
+			}
+
+			const int32 LocalSplatIndex = Data->SourceSplatCount++;
+			const int32 SourceWordOffset = SourceByteOffset / static_cast<int32>(sizeof(uint32));
+			for (int32 WordIndex = 0; WordIndex < Data->PackedSplatStrideWords; ++WordIndex)
+			{
+				const int32 PackedWordIndex = SourceWordOffset + WordIndex;
+				uint32 Word = 0;
+				if (reinterpret_cast<const uint32*>(Asset.PackedSplatData.GetData()) != nullptr && PackedWordIndex >= 0)
+				{
+					FMemory::Memcpy(&Word, Asset.PackedSplatData.GetData() + SourceByteOffset + WordIndex * static_cast<int32>(sizeof(uint32)), sizeof(uint32));
+				}
+				Data->PackedSplatWords.Add(Word);
+			}
+
+			Data->VisibleSplatIndices.Add(static_cast<uint32>(LocalSplatIndex));
+			Data->SplatChunkIndices.Add(RemappedChunkIndex != nullptr ? *RemappedChunkIndex : 0u);
+
+			const FGaussianSplatMobileChunk& SourceChunk = Asset.Chunks[OriginalChunkIndex];
 			const FVector ChunkCenter = FVector(SourceChunk.Bounds.Origin);
 			const FVector ChunkExtent = FVector(SourceChunk.Bounds.BoxExtent).ComponentMax(FVector(0.001));
-			const FVector CenterOffset = bCenterAssetAtComponentOrigin ? FVector(Asset.AssetBounds.Origin) : FVector::ZeroVector;
-			for (int32 SplatIndex = FMath::Max(0, FirstSplat); SplatIndex < EndSplat; ++SplatIndex)
+			const FVector NormalizedPosition(
+				static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 0)) / 65535.0,
+				static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 2)) / 65535.0,
+				static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, SourceByteOffset + 4)) / 65535.0);
+			FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
+			if (!Asset.bSourceCoordinatesConvertedToUnreal)
 			{
-				Data->SplatChunkIndices[SplatIndex] = static_cast<uint32>(ChunkIndex);
-				const int32 Offset = SplatIndex * Asset.PackedSplatStrideBytes;
-				if (Asset.PackedSplatData.IsValidIndex(Offset + 5))
-				{
-					const FVector NormalizedPosition(
-						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 0)) / 65535.0,
-						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 2)) / 65535.0,
-						static_cast<double>(ReadUInt16LE(Asset.PackedSplatData, Offset + 4)) / 65535.0);
-					FVector CenterLocal = ChunkCenter + ((NormalizedPosition * 2.0) - FVector(1.0)) * ChunkExtent - CenterOffset;
-					if (!Asset.bSourceCoordinatesConvertedToUnreal)
-					{
-						CenterLocal = FVector(CenterLocal.Z, CenterLocal.X, -CenterLocal.Y);
-					}
-					Data->SplatLocalCenters[SplatIndex] = FVector3f(CenterLocal);
-				}
+				CenterLocal = FVector(CenterLocal.Z, CenterLocal.X, -CenterLocal.Y);
 			}
+			Data->SplatLocalCenters.Add(FVector3f(CenterLocal));
 		}
 
+		Data->VisibleSplatCount = Data->VisibleSplatIndices.Num();
+		Data->SourceSplatCount = Data->VisibleSplatCount;
 		return Data;
 	}
 
@@ -979,6 +1196,9 @@ namespace
 			TEXT("CandidatePages=%d\n")
 			TEXT("CandidateChunks=%d\n")
 			TEXT("CulledChunks=%d\n")
+			TEXT("CameraChunkMode=%d\n")
+			TEXT("CameraChunkRadius=%.1f\n")
+			TEXT("CameraRadiusRejectedChunks=%d\n")
 			TEXT("ScreenErrorRejectedChunks=%d\n")
 			TEXT("ResidentBudgetRejectedChunks=%d\n")
 			TEXT("ResidentOverBudgetPages=%d\n")
@@ -1019,6 +1239,7 @@ namespace
 			TEXT("MinContribution=%.3f\n")
 			TEXT("MinPixelRadius=%.3f\n")
 			TEXT("SplatScale=%.3f\n")
+			TEXT("ReferenceParityMode=%d\n")
 			TEXT("MaxOverdrawProxy=%.1f\n")
 			TEXT("TransformPath=%d\n")
 			TEXT("SelectionHighestScore=%.3f\n")
@@ -1033,6 +1254,9 @@ namespace
 			Selection.CandidatePages,
 			Selection.CandidateChunks,
 			Selection.CulledChunks,
+			Selection.CameraChunkMode,
+			Selection.CameraChunkRadius,
+			Selection.CameraRadiusRejectedChunks,
 			Selection.ScreenErrorRejectedChunks,
 			Selection.ResidentBudgetRejectedChunks,
 			Selection.ResidentOverBudgetPages,
@@ -1073,6 +1297,7 @@ namespace
 			MobileGS_GetMinContribution(),
 			MobileGS_GetMinPixelRadius(),
 			MobileGS_GetSplatScale(),
+			MobileGS_GetReferenceParityMode(),
 			MobileGS_GetMaxOverdrawProxy(),
 			MobileGS_GetTransformPath(),
 			Selection.HighestSelectedScore,
@@ -1082,7 +1307,9 @@ namespace
 
 UMobileGaussianSplattingComponent::UMobileGaussianSplattingComponent()
 {
-	PrimaryComponentTick.bCanEverTick = false;
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.TickInterval = 0.25f;
 	bAutoActivate = true;
 	SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	SplatMaterial = ResolveMobileGSSplatMaterial(nullptr);
@@ -1095,12 +1322,72 @@ UMobileGaussianSplattingComponent::UMobileGaussianSplattingComponent()
 void UMobileGaussianSplattingComponent::SetMobileSplatAsset(UGaussianSplatMobileAsset* InAsset)
 {
 	MobileSplatAsset = InAsset;
+	bHasLastCameraChunkSelectionWorldPosition = false;
 	MarkRenderStateDirty();
 
 	if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
 	{
 		const FString AssetName = InAsset ? InAsset->GetName() : TEXT("None");
 		Module->RecordEvent(TEXT("MGS-AST-020"), TEXT("Asset"), FString::Printf(TEXT("Component asset assigned Asset=%s"), *AssetName));
+	}
+}
+
+bool UMobileGaussianSplattingComponent::TryGetCameraChunkView(FVector& OutCameraWorld, FVector& OutCameraLocal, FVector& OutCameraForwardLocal) const
+{
+	const UWorld* World = GetWorld();
+	if (World == nullptr)
+	{
+		return false;
+	}
+
+	const APlayerController* PlayerController = World->GetFirstPlayerController();
+	if (PlayerController == nullptr)
+	{
+		return false;
+	}
+
+	FRotator ViewRotation = FRotator::ZeroRotator;
+	PlayerController->GetPlayerViewPoint(OutCameraWorld, ViewRotation);
+	OutCameraLocal = GetComponentTransform().InverseTransformPositionNoScale(OutCameraWorld);
+	OutCameraForwardLocal = GetComponentTransform().InverseTransformVectorNoScale(ViewRotation.Vector()).GetSafeNormal();
+	if (OutCameraForwardLocal.IsNearlyZero())
+	{
+		OutCameraForwardLocal = FVector::ForwardVector;
+	}
+	return true;
+}
+
+void UMobileGaussianSplattingComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+	PrimaryComponentTick.TickInterval = MobileGS_GetCameraChunkTickInterval();
+	if (MobileGS_GetCameraChunkMode() == 0 || MobileGS_GetRenderBackend() != 1 || !HasValidMobileSplatAsset())
+	{
+		return;
+	}
+
+	FVector CameraWorld = FVector::ZeroVector;
+	FVector CameraLocal = FVector::ZeroVector;
+	FVector CameraForwardLocal = FVector::ForwardVector;
+	if (!TryGetCameraChunkView(CameraWorld, CameraLocal, CameraForwardLocal))
+	{
+		return;
+	}
+
+	const float MoveThreshold = MobileGS_GetCameraChunkMoveThreshold();
+	if (!bHasLastCameraChunkSelectionWorldPosition || FVector::Dist(CameraWorld, LastCameraChunkSelectionWorldPosition) >= MoveThreshold)
+	{
+		LastCameraChunkSelectionWorldPosition = CameraWorld;
+		bHasLastCameraChunkSelectionWorldPosition = true;
+		MarkRenderStateDirty();
+		if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
+		{
+			Module->RecordEvent(TEXT("MGS-CHK-010"), TEXT("Selection"), FString::Printf(TEXT("Camera chunk refresh CameraWorld=%s MoveThreshold=%.1f Radius=%.1f"),
+				*CameraWorld.ToCompactString(),
+				MoveThreshold,
+				MobileGS_GetCameraChunkRadius()));
+		}
 	}
 }
 
@@ -1132,18 +1419,19 @@ void UMobileGaussianSplattingComponent::OnRegister()
 		SplatMaterial = ResolveMobileGSSplatMaterial(SplatMaterial);
 	}
 
-	if (MobileSplatAsset == nullptr && !MobileGS_GetTestAssetPath().IsEmpty())
+	if (!MobileGS_GetTestAssetPath().IsEmpty())
 	{
 		if (UGaussianSplatMobileAsset* LoadedAsset = Cast<UGaussianSplatMobileAsset>(StaticLoadObject(UGaussianSplatMobileAsset::StaticClass(), nullptr, *MobileGS_GetTestAssetPath())))
 		{
 			MobileSplatAsset = LoadedAsset;
 			if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
 			{
-				Module->RecordEvent(TEXT("MGS-AST-030"), TEXT("Asset"), FString::Printf(TEXT("Test asset auto-loaded Asset=%s Splats=%lld Pages=%d Chunks=%d"),
+				Module->RecordEvent(TEXT("MGS-AST-030"), TEXT("Asset"), FString::Printf(TEXT("Test asset loaded Asset=%s Splats=%lld Pages=%d Chunks=%d Forced=%d"),
 					*LoadedAsset->GetName(),
 					LoadedAsset->MobileSplatCount,
 					LoadedAsset->Pages.Num(),
-					LoadedAsset->Chunks.Num()));
+					LoadedAsset->Chunks.Num(),
+					1));
 			}
 		}
 		else if (FMobileGaussianSplattingRuntimeModule* Module = FMobileGaussianSplattingRuntimeModule::Get())
@@ -1225,7 +1513,14 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 	FSelectionResult Selection;
 	if (HasValidMobileSplatAsset())
 	{
-		Selection = SelectVisibleSplats(*MobileSplatAsset, GetEffectivePreviewSplatDrawLimit(PreviewSplatDrawLimit));
+		FSelectionView SelectionView;
+		FVector CameraWorld = FVector::ZeroVector;
+		if (TryGetCameraChunkView(CameraWorld, SelectionView.CameraLocal, SelectionView.CameraForwardLocal))
+		{
+			SelectionView.bHasCamera = true;
+		}
+
+		Selection = SelectVisibleSplats(*MobileSplatAsset, GetEffectivePreviewSplatDrawLimit(PreviewSplatDrawLimit), SelectionView, bCenterAssetAtComponentOrigin);
 		if (MobileGS_GetRenderBackend() == 1)
 		{
 			const double GpuStartSeconds = FPlatformTime::Seconds();
@@ -1265,13 +1560,14 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				MobileGS_GetSplatScale(),
 				MobileGS_GetMaxOverdrawProxy(),
 				MobileGS_GetSortPolicy()));
-			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d AlphaRejected=%d NeedleRejected=%d BorderlineNeedles=%d OverdrawRejected=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
+			Module->RecordEvent(TEXT("MGS-SEL-100"), TEXT("Selection"), FString::Printf(TEXT("ChunksSelected=%d PagesResident=%d CandidateChunks=%d CandidatePages=%d VisibleSplats=%d CulledChunks=%d CameraRadiusRejected=%d ScreenRejected=%d ResidentRejected=%d ResidentOverBudgetPages=%d VisibleRejected=%d AlphaRejected=%d NeedleRejected=%d BorderlineNeedles=%d OverdrawRejected=%d SelectionMs=%.3f SortMode=%d DeviceTier=%d"),
 				Selection.SelectedChunks,
 				Selection.SelectedPages,
 				Selection.CandidateChunks,
 				Selection.CandidatePages,
 				Selection.VisibleSplatIndices.Num(),
 				Selection.CulledChunks,
+				Selection.CameraRadiusRejectedChunks,
 				Selection.ScreenErrorRejectedChunks,
 				Selection.ResidentBudgetRejectedChunks,
 				Selection.ResidentOverBudgetPages,
@@ -1283,6 +1579,13 @@ FPrimitiveSceneProxy* UMobileGaussianSplattingComponent::CreateSceneProxy()
 				Selection.SelectionMs,
 				MobileGS_GetSortMode(),
 				MobileGS_GetDeviceTier()));
+			Module->RecordEvent(TEXT("MGS-CHK-100"), TEXT("Selection"), FString::Printf(TEXT("CameraChunkMode=%d CameraChunkRadius=%.1f CameraRejectedChunks=%d CandidateChunks=%d SelectedChunks=%d VisibleSplats=%d"),
+				Selection.CameraChunkMode,
+				Selection.CameraChunkRadius,
+				Selection.CameraRadiusRejectedChunks,
+				Selection.CandidateChunks,
+				Selection.SelectedChunks,
+				Selection.VisibleSplatIndices.Num()));
 			Module->RecordEvent(TEXT("MGS-FLT-100"), TEXT("Filter"), FString::Printf(TEXT("NeedlePolicy=EffectiveRankCull NeedleRankCull=1.040 BorderlineRank=1.080 NeedleRejected=%d BorderlineNeedles=%d AlphaRejected=%d OverdrawRejected=%d VisibleSplats=%d"),
 				Selection.NeedleRejected,
 				Selection.BorderlineNeedles,

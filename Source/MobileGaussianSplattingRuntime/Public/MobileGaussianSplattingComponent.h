@@ -27,7 +27,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Debug", meta = (ClampMin = "1", ClampMax = "4096"))
 	int32 DebugSplatCount = 96;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering", meta = (ClampMin = "1", ClampMax = "1000000"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering", meta = (ClampMin = "1", ClampMax = "10000000"))
 	int32 PreviewSplatDrawLimit = 1000000;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mobile GS|Rendering")
@@ -55,7 +55,14 @@ public:
 	int32 GetRuntimeSplatCountEstimate() const;
 
 protected:
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void OnRegister() override;
 	virtual FPrimitiveSceneProxy* CreateSceneProxy() override;
 	virtual FBoxSphereBounds CalcBounds(const FTransform& LocalToWorld) const override;
+
+private:
+	bool TryGetCameraChunkView(FVector& OutCameraWorld, FVector& OutCameraLocal, FVector& OutCameraForwardLocal) const;
+
+	bool bHasLastCameraChunkSelectionWorldPosition = false;
+	FVector LastCameraChunkSelectionWorldPosition = FVector::ZeroVector;
 };

@@ -50,6 +50,7 @@ namespace
 			SHADER_PARAMETER(float, MinContribution)
 			SHADER_PARAMETER(float, MinPixelRadius)
 			SHADER_PARAMETER(float, SplatScale)
+			SHADER_PARAMETER(uint32, ReferenceParityMode)
 			SHADER_PARAMETER(FVector2f, ViewportSize)
 			SHADER_PARAMETER(uint32, PackedSplatStrideWords)
 			SHADER_PARAMETER(uint32, SourceSplatCount)
@@ -71,6 +72,7 @@ namespace
 
 		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 			SHADER_PARAMETER(float, MinAlpha)
+			SHADER_PARAMETER(uint32, ReferenceParityMode)
 		END_SHADER_PARAMETER_STRUCT()
 
 		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -178,6 +180,7 @@ namespace
 		VSParameters.MinContribution = FMath::Max(0.0f, ProxyData.MinContribution);
 		VSParameters.MinPixelRadius = FMath::Max(0.0f, ProxyData.MinPixelRadius);
 		VSParameters.SplatScale = FMath::Clamp(ProxyData.SplatScale, 0.01f, 4.0f);
+		VSParameters.ReferenceParityMode = ProxyData.ReferenceParityMode != 0 ? 1u : 0u;
 		VSParameters.ViewportSize = FVector2f(
 			FMath::Max(1, ViewRect.Width()),
 			FMath::Max(1, ViewRect.Height()));
@@ -190,6 +193,7 @@ namespace
 
 		FMobileGSSplatPS::FParameters PSParameters;
 		PSParameters.MinAlpha = FMath::Clamp(ProxyData.MinAlpha, 0.0f, 1.0f);
+		PSParameters.ReferenceParityMode = ProxyData.ReferenceParityMode != 0 ? 1u : 0u;
 		SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), PSParameters);
 
 		RHICmdList.SetStreamSource(0, nullptr, 0);

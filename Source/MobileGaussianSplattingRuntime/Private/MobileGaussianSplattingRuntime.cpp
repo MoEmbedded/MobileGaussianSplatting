@@ -55,6 +55,11 @@ namespace MobileGS
 		float SortViewAngleThresholdDeg = 2.0f;
 		float SortViewDistanceThreshold = 20.0f;
 		float SortActorTransformThreshold = 1.0f;
+		int32 CameraChunkMode = 0;
+		float CameraChunkRadius = 1500.0f;
+		float CameraChunkMoveThreshold = 400.0f;
+		float CameraChunkTickInterval = 0.25f;
+		int32 ReferenceParityMode = 0;
 	};
 
 	static int32 GEnable = 1;
@@ -75,8 +80,13 @@ namespace MobileGS
 	static float GSortViewAngleThresholdDeg = 2.0f;
 	static float GSortViewDistanceThreshold = 20.0f;
 	static float GSortActorTransformThreshold = 1.0f;
+	static int32 GCameraChunkMode = 0;
+	static float GCameraChunkRadius = 1500.0f;
+	static float GCameraChunkMoveThreshold = 400.0f;
+	static float GCameraChunkTickInterval = 0.25f;
 	static int32 GRenderBackend = 1;
 	static int32 GGpuDebugMode = 0;
+	static int32 GReferenceParityMode = 0;
 	static FString GTestAssetPath;
 	static int32 GTransformPath = 0;
 	static float GScreenErrorScale = 640.0f;
@@ -190,6 +200,30 @@ namespace MobileGS
 		TEXT("Component transform translation delta in Unreal units that triggers threshold sort rebuild."),
 		ECVF_Default);
 
+	static FAutoConsoleVariableRef CVarCameraChunkMode(
+		TEXT("r.MobileGS.CameraChunkMode"),
+		GCameraChunkMode,
+		TEXT("Runtime camera-near chunk selection. 0=disabled, 1=select full-quality chunks around the active camera."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarCameraChunkRadius(
+		TEXT("r.MobileGS.CameraChunkRadius"),
+		GCameraChunkRadius,
+		TEXT("Radius in component-local Unreal units for camera-near full-quality chunk selection."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarCameraChunkMoveThreshold(
+		TEXT("r.MobileGS.CameraChunkMoveThreshold"),
+		GCameraChunkMoveThreshold,
+		TEXT("Camera movement in Unreal units that refreshes camera-near chunk selection."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarCameraChunkTickInterval(
+		TEXT("r.MobileGS.CameraChunkTickInterval"),
+		GCameraChunkTickInterval,
+		TEXT("Component tick interval in seconds while camera-near chunk selection is active."),
+		ECVF_Default);
+
 	static FAutoConsoleVariableRef CVarRenderBackend(
 		TEXT("r.MobileGS.RenderBackend"),
 		GRenderBackend,
@@ -200,6 +234,12 @@ namespace MobileGS
 		TEXT("r.MobileGS.GpuDebugMode"),
 		GGpuDebugMode,
 		TEXT("GPU renderer debug mode. 0=normal, 1=screen-space splat grid, 2=projected-center fixed markers."),
+		ECVF_Default);
+
+	static FAutoConsoleVariableRef CVarReferenceParityMode(
+		TEXT("r.MobileGS.ReferenceParityMode"),
+		GReferenceParityMode,
+		TEXT("Reference GSplat diagnostic path. 0=mobile policy, 1=Spark/PlayCanvas-like footprint, alpha, and selection thresholds."),
 		ECVF_Default);
 
 	static FAutoConsoleVariableRef CVarTestAssetPath(
@@ -320,13 +360,29 @@ namespace MobileGS
 		Policy.SortViewAngleThresholdDeg = FMath::Max(0.0f, GSortViewAngleThresholdDeg);
 		Policy.SortViewDistanceThreshold = FMath::Max(0.0f, GSortViewDistanceThreshold);
 		Policy.SortActorTransformThreshold = FMath::Max(0.0f, GSortActorTransformThreshold);
+		Policy.CameraChunkMode = FMath::Clamp(GCameraChunkMode, 0, 1);
+		Policy.CameraChunkRadius = FMath::Max(1.0f, GCameraChunkRadius);
+		Policy.CameraChunkMoveThreshold = FMath::Max(1.0f, GCameraChunkMoveThreshold);
+		Policy.CameraChunkTickInterval = FMath::Clamp(GCameraChunkTickInterval, 0.05f, 10.0f);
+		Policy.ReferenceParityMode = FMath::Clamp(GReferenceParityMode, 0, 1);
+		if (Policy.ReferenceParityMode != 0)
+		{
+			Policy.MaxProjectedRadius = GMaxProjectedRadius > 0.0f ? GMaxProjectedRadius : 512.0f;
+			Policy.MinAlpha = GMinAlpha >= 0.0f ? GMinAlpha : 0.5f / 255.0f;
+			Policy.MinContribution = GMinContribution >= 0.0f ? GMinContribution : 0.0f;
+			Policy.MinPixelRadius = GMinPixelRadius >= 0.0f ? GMinPixelRadius : 0.0f;
+			Policy.SplatScale = GSplatScale > 0.0f ? GSplatScale : 1.0f;
+			Policy.MaxOverdrawProxy = GMaxOverdrawProxy > 0.0f ? GMaxOverdrawProxy : 0.0f;
+			Policy.SortPolicy = static_cast<int32>(ESortPolicy::EveryFrameHighQuality);
+			Policy.SortMinIntervalMs = 0.0f;
+		}
 		return Policy;
 	}
 
 	static FString BuildEffectivePolicyString()
 	{
 		const FEffectivePolicy Policy = GetEffectivePolicy();
-		return FString::Printf(TEXT("QualityProfile=%d DeviceTier=%d VisibleBudget=%d ResidentBudgetBytes=%lld MaxProjectedRadius=%.2f MinAlpha=%.5f MinContribution=%.3f MinPixelRadius=%.3f SplatScale=%.3f MaxOverdrawProxy=%.1f SortPolicy=%d SortMinIntervalMs=%.1f SortAngleDeg=%.2f SortDistance=%.2f SortActorTransform=%.2f"),
+		return FString::Printf(TEXT("QualityProfile=%d DeviceTier=%d VisibleBudget=%d ResidentBudgetBytes=%lld MaxProjectedRadius=%.2f MinAlpha=%.5f MinContribution=%.3f MinPixelRadius=%.3f SplatScale=%.3f MaxOverdrawProxy=%.1f SortPolicy=%d SortMinIntervalMs=%.1f SortAngleDeg=%.2f SortDistance=%.2f SortActorTransform=%.2f CameraChunkMode=%d CameraChunkRadius=%.1f CameraChunkMoveThreshold=%.1f CameraChunkTickInterval=%.2f ReferenceParityMode=%d"),
 			Policy.QualityProfile,
 			Policy.DeviceTier,
 			Policy.VisibleSplats,
@@ -341,7 +397,12 @@ namespace MobileGS
 			Policy.SortMinIntervalMs,
 			Policy.SortViewAngleThresholdDeg,
 			Policy.SortViewDistanceThreshold,
-			Policy.SortActorTransformThreshold);
+			Policy.SortActorTransformThreshold,
+			Policy.CameraChunkMode,
+			Policy.CameraChunkRadius,
+			Policy.CameraChunkMoveThreshold,
+			Policy.CameraChunkTickInterval,
+			Policy.ReferenceParityMode);
 	}
 }
 
@@ -411,6 +472,16 @@ void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
 		++AppliedCount;
 		UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-030 Runtime override %s=%.4f"), *Key, Target);
 	};
+	auto ApplyString = [&AppliedCount](const FString& Key, const FString& Value, const TCHAR* CVarName, FString& Target)
+	{
+		Target = Value;
+		if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(CVarName))
+		{
+			CVar->Set(*Target, ECVF_SetByCode);
+		}
+		++AppliedCount;
+		UE_LOG(LogMobileGSObs, Log, TEXT("MGS-CFG-030 Runtime override %s=%s"), *Key, *Target);
+	};
 
 	for (FString Line : Lines)
 	{
@@ -440,7 +511,7 @@ void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
 		}
 		else if (Key.Equals(TEXT("MaxVisibleSplats"), ESearchCase::IgnoreCase))
 		{
-			ApplyInt(Key, Value, TEXT("r.MobileGS.MaxVisibleSplats"), MobileGS::GMaxVisibleSplats, 0, 4000000);
+			ApplyInt(Key, Value, TEXT("r.MobileGS.MaxVisibleSplats"), MobileGS::GMaxVisibleSplats, 0, 10000000);
 		}
 		else if (Key.Equals(TEXT("MaxResidentBytes"), ESearchCase::IgnoreCase))
 		{
@@ -464,7 +535,7 @@ void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
 		}
 		else if (Key.Equals(TEXT("SplatScale"), ESearchCase::IgnoreCase))
 		{
-			ApplyFloat(Key, Value, TEXT("r.MobileGS.SplatScale"), MobileGS::GSplatScale, 0.0f, 4.0f);
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.SplatScale"), MobileGS::GSplatScale, 0.0f, 16.0f);
 		}
 		else if (Key.Equals(TEXT("MaxOverdrawProxy"), ESearchCase::IgnoreCase))
 		{
@@ -473,6 +544,10 @@ void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
 		else if (Key.Equals(TEXT("SortPolicy"), ESearchCase::IgnoreCase))
 		{
 			ApplyInt(Key, Value, TEXT("r.MobileGS.SortPolicy"), MobileGS::GSortPolicy, 0, 2);
+		}
+		else if (Key.Equals(TEXT("SortMode"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.SortMode"), MobileGS::GSortMode, 0, 2);
 		}
 		else if (Key.Equals(TEXT("SortMinIntervalMs"), ESearchCase::IgnoreCase))
 		{
@@ -489,6 +564,30 @@ void FMobileGaussianSplattingRuntimeModule::LoadRuntimeOverridesFromFile()
 		else if (Key.Equals(TEXT("SortActorTransformThreshold"), ESearchCase::IgnoreCase))
 		{
 			ApplyFloat(Key, Value, TEXT("r.MobileGS.SortActorTransformThreshold"), MobileGS::GSortActorTransformThreshold, 0.0f, 1000000.0f);
+		}
+		else if (Key.Equals(TEXT("CameraChunkMode"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.CameraChunkMode"), MobileGS::GCameraChunkMode, 0, 1);
+		}
+		else if (Key.Equals(TEXT("CameraChunkRadius"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.CameraChunkRadius"), MobileGS::GCameraChunkRadius, 1.0f, 1000000.0f);
+		}
+		else if (Key.Equals(TEXT("CameraChunkMoveThreshold"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.CameraChunkMoveThreshold"), MobileGS::GCameraChunkMoveThreshold, 1.0f, 1000000.0f);
+		}
+		else if (Key.Equals(TEXT("CameraChunkTickInterval"), ESearchCase::IgnoreCase))
+		{
+			ApplyFloat(Key, Value, TEXT("r.MobileGS.CameraChunkTickInterval"), MobileGS::GCameraChunkTickInterval, 0.05f, 10.0f);
+		}
+		else if (Key.Equals(TEXT("ReferenceParityMode"), ESearchCase::IgnoreCase))
+		{
+			ApplyInt(Key, Value, TEXT("r.MobileGS.ReferenceParityMode"), MobileGS::GReferenceParityMode, 0, 1);
+		}
+		else if (Key.Equals(TEXT("TestAssetPath"), ESearchCase::IgnoreCase))
+		{
+			ApplyString(Key, Value, TEXT("r.MobileGS.TestAssetPath"), MobileGS::GTestAssetPath);
 		}
 	}
 
@@ -754,7 +853,7 @@ float MobileGS_GetMinPixelRadius()
 
 float MobileGS_GetSplatScale()
 {
-	return FMath::Clamp(MobileGS::GetEffectivePolicy().SplatScale, 0.01f, 4.0f);
+	return FMath::Clamp(MobileGS::GetEffectivePolicy().SplatScale, 0.01f, 16.0f);
 }
 
 float MobileGS_GetMaxOverdrawProxy()
@@ -797,6 +896,26 @@ float MobileGS_GetSortActorTransformThreshold()
 	return MobileGS::GetEffectivePolicy().SortActorTransformThreshold;
 }
 
+int32 MobileGS_GetCameraChunkMode()
+{
+	return MobileGS::GetEffectivePolicy().CameraChunkMode;
+}
+
+float MobileGS_GetCameraChunkRadius()
+{
+	return MobileGS::GetEffectivePolicy().CameraChunkRadius;
+}
+
+float MobileGS_GetCameraChunkMoveThreshold()
+{
+	return MobileGS::GetEffectivePolicy().CameraChunkMoveThreshold;
+}
+
+float MobileGS_GetCameraChunkTickInterval()
+{
+	return MobileGS::GetEffectivePolicy().CameraChunkTickInterval;
+}
+
 int32 MobileGS_GetTransformPath()
 {
 	return MobileGS::GTransformPath;
@@ -810,6 +929,11 @@ int32 MobileGS_GetRenderBackend()
 int32 MobileGS_GetGpuDebugMode()
 {
 	return MobileGS::GGpuDebugMode;
+}
+
+int32 MobileGS_GetReferenceParityMode()
+{
+	return MobileGS::GetEffectivePolicy().ReferenceParityMode;
 }
 
 float MobileGS_GetScreenErrorScale()

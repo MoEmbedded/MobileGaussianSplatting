@@ -23,6 +23,7 @@ struct FMobileGSGpuProxyData : public TSharedFromThis<FMobileGSGpuProxyData, ESP
 	float MinContribution = 2.0f;
 	float MinPixelRadius = 0.5f;
 	float SplatScale = 1.0f;
+	int32 ReferenceParityMode = 0;
 	int32 PackedSplatStrideWords = 6;
 	int32 SourceSplatCount = 0;
 	int32 VisibleSplatCount = 0;

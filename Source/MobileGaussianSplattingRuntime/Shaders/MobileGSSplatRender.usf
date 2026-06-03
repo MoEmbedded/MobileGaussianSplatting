@@ -21,6 +21,7 @@ float MinContribution;
 float MinPixelRadius;
 float SplatScale;
 float2 ViewportSize;
+uint ReferenceParityMode;
 uint PackedSplatStrideWords;
 uint SourceSplatCount;
 uint VisibleSplatCount;
@@ -217,7 +218,7 @@ bool BuildEllipseAxes(float2 VX, float2 VY, float2 VZ, float Opacity, out float2
 	float C0 = VX.y * VX.y + VY.y * VY.y + VZ.y * VZ.y;
 	float DetOrig = A0 * C0 - B0 * B0;
 	float Contribution = Opacity * 6.2831853 * sqrt(max(DetOrig, 0.0));
-	if (Contribution < MinContribution)
+	if (ReferenceParityMode == 0u && Contribution < MinContribution)
 	{
 		return false;
 	}
@@ -234,8 +235,9 @@ bool BuildEllipseAxes(float2 VX, float2 VY, float2 VZ, float Opacity, out float2
 	float Lambda1 = max(Mid - Radius, 0.1);
 
 	float SmallerViewport = min(1024.0, min(ViewportSize.x, ViewportSize.y));
-	float L0 = 2.0 * min(sqrt(2.0 * Lambda0) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
-	float L1 = 2.0 * min(sqrt(2.0 * Lambda1) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
+	float MaxStdDev = ReferenceParityMode != 0u ? sqrt(8.0) : 2.0 * sqrt(2.0);
+	float L0 = min(MaxStdDev * sqrt(max(Lambda0, 0.0)) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
+	float L1 = min(MaxStdDev * sqrt(max(Lambda1, 0.0)) * SplatScale, min(SmallerViewport, MaxProjectedRadius));
 	if (max(L0, L1) < MinPixelRadius)
 	{
 		return false;
@@ -328,12 +330,15 @@ FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_Insta
 	{
 		CenterLocal = ConvertSourcePositionToUnreal(CenterLocal);
 	}
-	Radii = ConditionNeedleRadii(Radii, DecodedColor.a);
-	if (max(Radii.x, max(Radii.y, Radii.z)) <= 0.0)
+	if (ReferenceParityMode == 0u)
 	{
-		return Output;
+		Radii = ConditionNeedleRadii(Radii, DecodedColor.a);
+		if (max(Radii.x, max(Radii.y, Radii.z)) <= 0.0)
+		{
+			return Output;
+		}
+		Radii = ClampTier0Anisotropy(Radii);
 	}
-	Radii = ClampTier0Anisotropy(Radii);
 	float4 CenterClip = ClipFromLocal(CenterLocal);
 
 	if (DebugMode == 2u)
@@ -399,12 +404,12 @@ FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_Insta
 	};
 
 	float2 Corner = Corners[VertexId & 3u];
-	float CornerClip = ComputeCornerClip(DecodedColor.a * AaFactor);
+	float CornerClip = ReferenceParityMode != 0u ? 1.0 : ComputeCornerClip(DecodedColor.a * AaFactor);
 	Corner *= CornerClip;
 	float2 PixelOffset = Axis0 * Corner.x + Axis1 * Corner.y;
 	float2 NdcOffset = PixelOffset / max(ViewportSize, float2(1.0, 1.0)) * float2(2.0, -2.0);
 	Output.Position = float4(CenterClip.xy + NdcOffset * CenterClip.w, CenterClip.z, CenterClip.w);
-	Output.GaussianUV = Corner;
+	Output.GaussianUV = ReferenceParityMode != 0u ? Corner * sqrt(8.0) : Corner;
 	Output.Color = float4(DecodedColor.rgb, DecodedColor.a * AaFactor);
 	return Output;
 }
@@ -412,11 +417,14 @@ FMobileGSVSOutput MainVS(uint VertexId : SV_VertexID, uint InstanceId : SV_Insta
 float4 MainPS(FMobileGSVSOutput Input) : SV_Target0
 {
 	float Radius2 = dot(Input.GaussianUV, Input.GaussianUV);
-	if (Radius2 > 1.0)
+	float RadiusLimit = ReferenceParityMode != 0u ? 8.0 : 1.0;
+	if (Radius2 > RadiusLimit)
 	{
 		discard;
 	}
-	float Kernel = (exp(Radius2 * -4.0) - exp(-4.0)) * (1.0 / (1.0 - exp(-4.0)));
+	float Kernel = ReferenceParityMode != 0u
+		? exp(-0.5 * Radius2)
+		: (exp(Radius2 * -4.0) - exp(-4.0)) * (1.0 / (1.0 - exp(-4.0)));
 	float Alpha = Input.Color.a * Kernel;
 	clip(Alpha - MinAlpha);
 	return float4(Input.Color.rgb * Alpha, Alpha);
