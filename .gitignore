@@ -3,6 +3,10 @@ Intermediate/
 Saved/
 DerivedDataCache/
 .vs/
+Artifacts/
+Android_ASTC/
+Build/
+PackageOutput/
 *.sln
 *.suo
 *.user

@@ -1,5 +1,5 @@
 param(
-	[string]$PackageName = "com.YourCompany.MostOptimizedAndroid",
+	[string]$PackageName = "com.example.yourgame",
 	[string]$OutputRoot = ".\Artifacts\AndroidRuns",
 	[switch]$CapturePerfetto,
 	[int]$PerfettoSeconds = 20

@@ -1,0 +1,18 @@
+* text=auto
+
+*.uasset binary
+*.umap binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.sog binary
+*.spz binary
+*.ply binary
+*.ksplat binary
+*.pak binary
+*.apk binary
+*.dll binary
+*.pdb binary
+*.lib binary
+*.so binary
